@@ -72,6 +72,13 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
+      - name: Collect latest commit metadata
+        id: commit
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "time=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+          echo "msg_b64=$(git log -1 --format=%B | base64 -w 0)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
@@ -81,5 +88,9 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_COMMIT_SHA=${{ steps.commit.outputs.sha }}
+            APP_COMMIT_MSG_B64=${{ steps.commit.outputs.msg_b64 }}
+            APP_COMMIT_TIME=${{ steps.commit.outputs.time }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

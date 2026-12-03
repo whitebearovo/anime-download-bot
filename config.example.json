@@ -26,6 +26,13 @@
     "admin_bypass": true,
     "limits_file": "data/task_limits.json"
   },
+  "update_notify": {
+    "enabled": true,
+    "notify_whitelisted_groups": true,
+    "notify_groups": [],
+    "notify_users": [],
+    "state_file": "data/last_notified_commit.json"
+  },
   "cloudreve": {
     "enabled": true,
     "base_url": "https://pan.example.com",
