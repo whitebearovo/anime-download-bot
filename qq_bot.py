@@ -826,33 +826,49 @@ class SearchSession:
     page: int = 1
 
 
-HELP_TEXT = (
-    "【番劇搜索與離線下載機器人指令說明】\n"
-    "1. 搜索番劇：直接發送番名，或「搜 關鍵詞」\n"
-    "   例：@機器人 葬送的芙莉蓮\n"
-    "   例：@機器人 搜 芙莉蓮 +1080 +简 -合集\n"
-    "2. 分頁瀏覽：發送「下一頁」「上一頁」或「p2」\n"
-    "3. 查看單條詳情/磁力：發送「#序號」或「磁力 序號」\n"
-    "   例：@機器人 #1\n"
-    "4. 離線下載到網盤（完成後自動回傳分享鏈接）：\n"
-    "   例：@機器人 下載 #1\n"
-    "   例：@機器人 下載 magnet:?xt=urn:btih:...\n"
-    "5. 離線任務管理：\n"
-    "   @機器人 任務 — 查看下載中／已完成任務與進度\n"
-    "   @機器人 分享 <任務ID> — 為已完成任務生成分享鏈接\n"
-    "   @機器人 取消 <任務ID> — 取消進行中的離線下載\n"
-    "6. 番劇與字幕組查詢：\n"
-    "   @機器人 字幕組 3821 ｜ @機器人 番劇 3821 233\n"
-    "7. 白名單與管理員指令：\n"
-    "   @機器人 我的ID — 查看自身 OpenID 與當前群 ID\n"
-    "   @機器人 開啟白名單 / 關閉白名單 —（管理員）開啟或關閉本群白名單\n"
-    "   @機器人 加白 <用戶ID或@某人> / 刪白 <用戶ID或@某人> —（管理員）管理用戶白名單\n"
-    "   @機器人 白名單 —（管理員）查看當前白名單列表\n"
-    "8. 任務並發與冷卻限額：\n"
-    "   @機器人 限額 — 查看當前群並發上限與提交冷卻間隔\n"
-    "   @機器人 設置並發 [全局] <數量> —（管理員）設置同時最大任務數（0=不限）\n"
-    "   @機器人 設置間隔 [全局] <秒數> —（管理員）設置兩次提交最小間隔秒數（0=不限）\n"
-    "   @機器人 限額 [全局] <並發> <間隔> ｜ @機器人 限額 重置 —（管理員）快捷配置"
+HELP_SEARCH_TEXT = (
+    "🔍 【番劇搜索指令詳解】\n"
+    "1. 關鍵字搜索（直接發番名或加「搜」）：\n"
+    "   • @機器人 葬送的芙莉蓮\n"
+    "   • @機器人 搜 葬送的芙莉蓮 +1080 +简 -合集\n"
+    "   （+詞 表示必須包含，-詞 表示排除）\n"
+    "2. 翻頁瀏覽（結果緩存 30 分鐘）：\n"
+    "   • @機器人 下一頁 / 上一頁 / p2\n"
+    "3. 查看單條完整詳情與磁力：\n"
+    "   • @機器人 #1  或  @機器人 磁力 1 2\n"
+    "4. 按番劇 ID 與字幕組精準抓取：\n"
+    "   • @機器人 字幕組 3821（列出字幕組 ID）\n"
+    "   • @機器人 番劇 3821 233 +1080（抓指定字幕組資源）"
+)
+
+HELP_DOWNLOAD_TEXT = (
+    "⬇️ 【網盤離線下載指令詳解】\n"
+    "1. 提交離線下載（完成後自動建立分享鏈接回傳）：\n"
+    "   • @機器人 下載 #1（從上次搜索結果選取）\n"
+    "   • @機器人 下載 magnet:?xt=urn:btih:...\n"
+    "2. 查詢任務與進度：\n"
+    "   • @機器人 任務  或  @機器人 進度\n"
+    "3. 手動生成分享鏈接（適合超時或歷史已完成任務）：\n"
+    "   • @機器人 分享 <任務ID>\n"
+    "4. 取消進行中的任務：\n"
+    "   • @機器人 取消 <任務ID>\n"
+    "5. 查看當前群並發上限與冷卻時間：\n"
+    "   • @機器人 限額"
+)
+
+HELP_ADMIN_TEXT = (
+    "🛡️ 【管理員專屬指令詳解】\n"
+    "1. 群／用戶白名單管理：\n"
+    "   • @機器人 開啟白名單 [群ID] — 開啟本群（或指定群）白名單\n"
+    "   • @機器人 關閉白名單 [群ID] — 關閉本群（或指定群）白名單\n"
+    "   • @機器人 加白 <用戶ID或@某人> — 單獨授權用戶（亦支持 加白 群 <群ID>）\n"
+    "   • @機器人 刪白 <用戶ID或@某人> — 移除用戶授權（亦支持 刪白 群 <群ID>）\n"
+    "   • @機器人 白名單 — 查看當前白名單與管理員列表\n"
+    "2. 群任務並發與提交冷卻配置（0 表示不限）：\n"
+    "   • @機器人 設置並發 [全局] <數量> — 控制同時最多任務數\n"
+    "   • @機器人 設置間隔 [全局] <秒數> — 控制兩次提交最小冷卻秒數\n"
+    "   • @機器人 限額 [全局] <並發> <間隔> — 一次同時設置（例：限額 2 60）\n"
+    "   • @機器人 限額 重置 — 清除本群自定義配置，恢復全局默認"
 )
 
 
@@ -1366,13 +1382,85 @@ class AnimeBotHandler:
 
         return None
 
+    def build_help_menu(self, ctx: CommandContext, topic: str = "") -> str:
+        """生成分組清晰、按身份（普通用戶／管理員）適配的幫助菜單。"""
+        t = topic.strip().lower()
+        if t in ("搜索", "搜", "search", "番劇", "番剧"):
+            return HELP_SEARCH_TEXT
+        if t in ("下載", "下载", "download", "dl", "任務", "任务", "網盤", "网盘"):
+            return HELP_DOWNLOAD_TEXT
+        if t in ("管理", "管理員", "管理员", "admin", "白名單", "白名单", "限額", "限额"):
+            return HELP_ADMIN_TEXT
+
+        is_admin = bool(self.whitelist and self.whitelist.is_admin(ctx.user_id))
+        is_allowed = (not self.whitelist) or self.whitelist.is_allowed(ctx.user_id, ctx.group_id, ctx.channel_id)
+
+        sections: list[str] = ["📖 【番劇搜索與離線下載機器人 · 指令菜單】"]
+        if not is_allowed:
+            if ctx.group_id:
+                sections.append("⚠️ 本群尚未開啟白名單，請聯繫管理員發送「開啟白名單」後即可使用以下功能。")
+            else:
+                sections.append("⚠️ 你尚未在白名單中，請先發送「我的ID」並交由管理員加白。")
+
+        sections.append(
+            "\n🔍 番劇搜索\n"
+            "  • <番名> 或 搜 <關鍵詞> [+包含] [-排除]\n"
+            "  • 下一頁 / 上一頁 / p2 — 翻頁瀏覽\n"
+            "  • #序號 — 查看詳情與磁力\n"
+            "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID]"
+        )
+
+        if self.cloudreve is not None or self.quota is not None:
+            sections.append(
+                "\n⬇️ 離線下載（Cloudreve）\n"
+                "  • 下載 #序號 或 下載 <磁力鏈接> — 離線下載並自動回傳分享\n"
+                "  • 任務 / 進度 — 查看下載中與已完成任務\n"
+                "  • 分享 <任務ID> ｜ 取消 <任務ID>"
+            )
+
+        sections.append(
+            "\n⚙️ 狀態與身份\n"
+            "  • 限額 — 查看當前群任務並發上限與冷卻間隔\n"
+            "  • 我的ID — 查看自身 OpenID 與當前群 ID"
+        )
+
+        if is_admin:
+            sections.append(
+                "\n🛡️ 管理員指令\n"
+                "  • 開啟白名單 / 關閉白名單 / 白名單\n"
+                "  • 加白 <ID或@某人> / 刪白 <ID或@某人>\n"
+                "  • 設置並發 [全局] <數> ｜ 設置間隔 [全局] <秒>\n"
+                "  • 限額 [全局] <並發> <間隔> ｜ 限額 重置"
+            )
+            sections.append("\n💡 發送「幫助 搜索」「幫助 下載」「幫助 管理」查看詳細示例。")
+        else:
+            sections.append("\n💡 發送「幫助 搜索」「幫助 下載」查看詳細示例。")
+
+        return "\n".join(sections)
+
+    def _handle_help_command(self, text: str, ctx: CommandContext) -> str | None:
+        if not text:
+            return self.build_help_menu(ctx)
+        m_help = re.fullmatch(
+            r"/?(?:help|menu|\?|幫助|帮助|菜單|菜单|指令|命令|功能)(?:\s+(\S+))?",
+            text, re.IGNORECASE,
+        )
+        if m_help:
+            return self.build_help_menu(ctx, m_help.group(1) or "")
+        return None
+
     def handle_command(self, session_key: str, raw_content: str,
                        reply_fn: Callable[[str], Any] | None = None,
                        ctx: CommandContext | None = None) -> str:
         text = self.clean_query_text(raw_content)
         context = ctx or CommandContext()
 
-        # 優先處理身份查詢與管理員白名單控制指令
+        # 優先處理幫助菜單（未開啟白名單時也可查看菜單並提示授權狀態）
+        help_reply = self._handle_help_command(text, context)
+        if help_reply is not None:
+            return help_reply
+
+        # 處理身份查詢與管理員白名單控制指令
         wl_reply = self._handle_whitelist_command(text, context)
         if wl_reply is not None:
             return wl_reply
@@ -1382,7 +1470,7 @@ class AnimeBotHandler:
             if context.group_id:
                 return (
                     "🔒 本群尚未開啟白名單權限，請聯繫管理員在群內發送「@機器人 開啟白名單」後再使用。\n"
-                    f"（你的用戶 ID：{context.user_id}）"
+                    f"（你的用戶 ID：{context.user_id}，發送「菜單」可查看功能說明）"
                 )
             if context.channel_id:
                 return "🔒 當前子頻道尚未開啟白名單權限，請聯繫管理員發送「@機器人 開啟白名單」後再使用。"
@@ -1390,9 +1478,6 @@ class AnimeBotHandler:
                 "🔒 你尚未在白名單中，無法使用機器人。\n"
                 f"請將你的用戶 ID 發送給管理員加白：{context.user_id}"
             )
-
-        if not text or text.lower() in ("help", "/help", "幫助", "/幫助", "帮助", "/帮助", "菜單", "菜单", "?"):
-            return HELP_TEXT
 
         # 0) 任務並發與冷卻限額管理指令
         quota_reply = self._handle_quota_command(text, context)
@@ -1682,7 +1767,8 @@ class QQBotWebhookApp:
         stripped = content.strip()
         return stripped.startswith((
             "/搜", "/search", "/番劇", "/番剧", "/字幕組", "/字幕组",
-            "/幫助", "/帮助", "/help", "/下載", "/下载", "/dl",
+            "/幫助", "/帮助", "/help", "/菜單", "/菜单", "/menu", "/指令", "/命令",
+            "/下載", "/下载", "/dl",
             "/任務", "/任务", "/進度", "/进度", "/分享", "/share", "/取消", "/cancel",
             "/開啟白名單", "/开启白名单", "/關閉白名單", "/关闭白名单",
             "/白名單", "/白名单", "/加白", "/刪白", "/删白", "/我的id", "/我的ID",

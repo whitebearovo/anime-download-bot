@@ -743,6 +743,28 @@ class TaskQuotaTest(unittest.TestCase):
             reloaded2 = TaskQuotaManager(TaskLimitsConfig(limits_file=str(lim_path)))
             self.assertEqual(reloaded2.get_limits(group_a), (4, 15, False))
 
+    def test_07_help_menu_role_aware_and_submenus(self) -> None:
+        wl = WhitelistManager(enabled=True, admin_ids=["ADM_1"], storage_path=None)
+        handler = AnimeBotHandler(FakeSpider(), page_size=3, cloudreve=_StubCloudreve(), whitelist=wl)  # type: ignore[arg-type]
+
+        # 未授权群成员发送「菜单」仍可看到菜单与未授权提示，且不显示管理员指令
+        u_ctx = CommandContext(user_id="USER_1", group_id="GRP_UNAUTH")
+        menu_u = handler.handle_command("s", "菜单", ctx=u_ctx)
+        self.assertIn("指令菜單", menu_u)
+        self.assertIn("尚未開啟白名單", menu_u)
+        self.assertNotIn("管理員指令", menu_u)
+
+        # 管理员发送「帮助」显示管理员专属区块
+        a_ctx = CommandContext(user_id="ADM_1", group_id="GRP_UNAUTH")
+        menu_a = handler.handle_command("s", "帮助", ctx=a_ctx)
+        self.assertIn("管理員指令", menu_a)
+        self.assertNotIn("尚未開啟白名單", menu_a)
+
+        # 分类子菜单
+        self.assertIn("番劇搜索指令詳解", handler.handle_command("s", "帮助 搜索", ctx=u_ctx))
+        self.assertIn("網盤離線下載指令詳解", handler.handle_command("s", "菜单 下载", ctx=u_ctx))
+        self.assertIn("管理員專屬指令詳解", handler.handle_command("s", "help admin", ctx=a_ctx))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
