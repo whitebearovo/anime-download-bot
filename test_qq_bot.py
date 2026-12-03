@@ -26,6 +26,7 @@ from qq_bot import (
     CommandContext,
     DownloadHistoryStore,
     DownloadRecord,
+    KeyboardConfig,
     QQBotClient,
     QQBotSigner,
     QQBotWebhookApp,
@@ -92,6 +93,8 @@ class MockQQPlatform:
         self.token_calls = 0
         self.sent_messages: list[tuple[str, dict]] = []
         self.reject_url_once = False
+        self.reject_markdown_code = 0
+        self.markdown_reject_calls = 0
         self.event = threading.Event()
 
         parent = self
@@ -108,6 +111,15 @@ class MockQQPlatform:
                 auth = self.headers.get("Authorization", "")
                 if auth != "QQBot MOCK_TOKEN_123":
                     self._json(401, {"err_code": 11243, "message": "invalid token"})
+                    return
+
+                if parent.reject_markdown_code and body.get("msg_type") == 2:
+                    parent.markdown_reject_calls += 1
+                    self._json(200, {
+                        "err_code": parent.reject_markdown_code,
+                        "message": "no markdown permission",
+                        "trace_id": "tr_md",
+                    })
                     return
 
                 if parent.reject_url_once and "magnet:?xt=" in body.get("content", ""):
@@ -157,6 +169,7 @@ class QQBotWebhookTest(unittest.TestCase):
             whitelist_enabled=False,
             update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
             download_history_file="",
+            keyboard=KeyboardConfig(enabled=False),
         )
         base = f"http://127.0.0.1:{self.mock_qq.port}"
         client = QQBotClient(
@@ -503,6 +516,7 @@ class CloudreveIntegrationTest(unittest.TestCase):
             task_limits=TaskLimitsConfig(max_concurrent_per_group=0, submit_interval_seconds=0, limits_file=""),
             update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
             download_history_file="",
+            keyboard=KeyboardConfig(enabled=False),
             cloudreve=cr_cfg,
         )
         qq_base = f"http://127.0.0.1:{self.mock_qq.port}"
@@ -1134,6 +1148,86 @@ class DownloadHistoryTest(unittest.TestCase):
         idle_out = handler.handle_command("p_sess", "任务", ctx=ctx)
         self.assertIn("當前無剩餘未完成任務", idle_out)
         self.assertIn("本群配額：進行中 0/3（還可提交 3 個）", idle_out)
+
+    def test_13_qq_keyboard_pagination_buttons_and_fallback(self) -> None:
+        mock_qq = MockQQPlatform()
+        try:
+            base = f"http://127.0.0.1:{mock_qq.port}"
+            kb_cfg = KeyboardConfig(enabled=True, auto_enter=True, fallback_cooldown_seconds=600)
+            client = QQBotClient(
+                "11111111", "DG5g3B4j9X2KOErG",
+                api_base=base, token_url=f"{base}/app/getAppAccessToken",
+                keyboard_config=kb_cfg,
+            )
+            stub_cr = _StubCloudreve()
+            handler = AnimeBotHandler(FakeSpider(), page_size=3, cloudreve=stub_cr, keyboard_config=kb_cfg)  # type: ignore[arg-type]
+
+            # 1. 第 1 頁：應生成「下一頁 (2/3)」、簡繁切換與快捷下載 #1~#3 按鈕，並以 msg_type=2 發送
+            ctx_u1 = CommandContext(user_id="U_SEARCHER", group_id="GRP_KB")
+            r1 = handler.handle_command_reply("group:GRP_KB:U_SEARCHER", "葬送的芙莉莲", ctx=ctx_u1)
+            self.assertIsNotNone(r1.keyboard)
+            assert r1.keyboard is not None
+            rows1 = r1.keyboard["content"]["rows"]
+            self.assertEqual([b["action"]["data"] for b in rows1[0]["buttons"]], ["p2"])
+            self.assertEqual([b["action"]["data"] for b in rows1[1]["buttons"]], ["簡體", "繁體", "全部字幕"])
+            self.assertEqual([b["action"]["data"] for b in rows1[2]["buttons"]], ["下載 #1", "下載 #2", "下載 #3"])
+            self.assertTrue(all(b["action"]["type"] == 2 and b["action"]["enter"] is True for b in rows1[0]["buttons"]))
+            self.assertTrue(all(b["action"]["unsupport_tips"] for b in rows1[0]["buttons"]))
+
+            client.reply_group("GRP_KB", r1.text, msg_id="M_KB_1", keyboard=r1.keyboard)
+            _, sent1 = mock_qq.sent_messages[-1]
+            self.assertEqual(sent1["msg_type"], 2)
+            self.assertNotIn("content", sent1)
+            self.assertIn("第 1/3 頁", sent1["markdown"]["content"])
+            self.assertEqual(sent1["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"], "p2")
+
+            # 2. 同群另一位成員點擊「下一頁 (p2)」可透過群共享會話翻到第 2 頁，同時擁有上一頁(p1)與下一頁(p3)
+            ctx_u2 = CommandContext(user_id="U_OTHER", group_id="GRP_KB")
+            r2 = handler.handle_command_reply("group:GRP_KB:U_OTHER", "p2", ctx=ctx_u2)
+            self.assertIn("第 2/3 頁", r2.text)
+            assert r2.keyboard is not None
+            self.assertEqual([b["action"]["data"] for b in r2.keyboard["content"]["rows"][0]["buttons"]], ["p1", "p3"])
+
+            # 第 3 頁（末頁）顯示「上一頁 (p2)」與「回首頁 (p1)」
+            r3 = handler.handle_command_reply("group:GRP_KB:U_OTHER", "p3", ctx=ctx_u2)
+            self.assertIn("第 3/3 頁", r3.text)
+            assert r3.keyboard is not None
+            self.assertEqual([b["action"]["data"] for b in r3.keyboard["content"]["rows"][0]["buttons"]], ["p2", "p1"])
+
+            # 3. 模板模式（markdown_template_id + keyboard_template_id）正確組裝並將 \n 轉 \r
+            tpl_client = QQBotClient(
+                "11111111", "DG5g3B4j9X2KOErG",
+                api_base=base, token_url=f"{base}/app/getAppAccessToken",
+                keyboard_config=KeyboardConfig(
+                    enabled=True, markdown_template_id="MD_TPL_100",
+                    markdown_template_param="body", keyboard_template_id="KB_TPL_200",
+                ),
+            )
+            tpl_client.reply_group("GRP_KB", "line1\nline2", msg_id="M_KB_TPL", keyboard=r1.keyboard)
+            _, sent_tpl = mock_qq.sent_messages[-1]
+            self.assertEqual(sent_tpl["msg_type"], 2)
+            self.assertEqual(sent_tpl["markdown"]["custom_template_id"], "MD_TPL_100")
+            self.assertEqual(sent_tpl["markdown"]["params"], [{"key": "body", "values": ["line1\rline2"]}])
+            self.assertEqual(sent_tpl["keyboard"], {"id": "KB_TPL_200"})
+
+            # 4. 無權限錯誤 (304036) 自動無縫降級為純文本 msg_type=0，並進入冷卻期避免後續浪費 msg_seq
+            mock_qq.reject_markdown_code = 304036
+            mock_qq.markdown_reject_calls = 0
+            client.reply_group("GRP_KB", r2.text, msg_id="M_KB_FALLBACK", keyboard=r2.keyboard)
+            self.assertEqual(mock_qq.markdown_reject_calls, 1)
+            _, sent_fb = mock_qq.sent_messages[-1]
+            self.assertEqual(sent_fb["msg_type"], 0)
+            self.assertEqual(sent_fb["msg_seq"], 2)
+            self.assertIn("第 2/3 頁", sent_fb["content"])
+
+            # 冷卻期內下一條直接發純文本，不再觸發 304036
+            client.reply_group("GRP_KB", r3.text, msg_id="M_KB_AFTER_CD", keyboard=r3.keyboard)
+            self.assertEqual(mock_qq.markdown_reject_calls, 1)
+            _, sent_cd = mock_qq.sent_messages[-1]
+            self.assertEqual(sent_cd["msg_type"], 0)
+            self.assertEqual(sent_cd["msg_seq"], 1)
+        finally:
+            mock_qq.close()
 
 
 if __name__ == "__main__":

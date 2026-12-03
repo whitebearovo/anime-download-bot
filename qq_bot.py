@@ -94,6 +94,7 @@ class BotConfig:
     task_limits: "TaskLimitsConfig" = field(default_factory=lambda: TaskLimitsConfig())
     update_notify: "UpdateNotifyConfig" = field(default_factory=lambda: UpdateNotifyConfig())
     download_history_file: str = "data/download_history.json"
+    keyboard: "KeyboardConfig" = field(default_factory=lambda: KeyboardConfig())
     cloudreve: CloudreveConfig = field(default_factory=CloudreveConfig)
 
     @classmethod
@@ -146,6 +147,14 @@ class BotConfig:
         if os.getenv("QQ_BOT_NOTIFY_USERS"):
             un_raw["notify_users"] = [x.strip() for x in os.getenv("QQ_BOT_NOTIFY_USERS", "").split(",") if x.strip()]
 
+        kb_raw = dict(data.get("keyboard") or {})
+        if os.getenv("QQ_BOT_KEYBOARD_ENABLED") is not None:
+            kb_raw["enabled"] = os.getenv("QQ_BOT_KEYBOARD_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+        if os.getenv("QQ_BOT_MARKDOWN_TEMPLATE_ID"):
+            kb_raw["markdown_template_id"] = os.getenv("QQ_BOT_MARKDOWN_TEMPLATE_ID", "").strip()
+        if os.getenv("QQ_BOT_KEYBOARD_TEMPLATE_ID"):
+            kb_raw["keyboard_template_id"] = os.getenv("QQ_BOT_KEYBOARD_TEMPLATE_ID", "").strip()
+
         return cls(
             app_id=str(os.getenv("QQ_BOT_APP_ID", data.get("app_id", ""))).strip(),
             app_secret=str(os.getenv("QQ_BOT_SECRET", data.get("app_secret", ""))).strip(),
@@ -169,8 +178,39 @@ class BotConfig:
             task_limits=TaskLimitsConfig.from_dict(tl_raw),
             update_notify=UpdateNotifyConfig.from_dict(un_raw),
             download_history_file=str(os.getenv("QQ_BOT_HISTORY_FILE", data.get("download_history_file", "data/download_history.json"))),
+            keyboard=KeyboardConfig.from_dict(kb_raw),
             cloudreve=CloudreveConfig.from_dict(cr_raw),
         )
+
+
+@dataclass
+class KeyboardConfig:
+    """QQ 官方機器人內嵌消息按鈕（msg_type=2 Markdown + Keyboard）配置。"""
+    enabled: bool = True
+    markdown_template_id: str = ""
+    markdown_template_param: str = "content"
+    keyboard_template_id: str = ""
+    auto_enter: bool = True
+    fallback_cooldown_seconds: int = 1800
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> KeyboardConfig:
+        d = data or {}
+        return cls(
+            enabled=bool(d.get("enabled", True)),
+            markdown_template_id=str(d.get("markdown_template_id", "") or "").strip(),
+            markdown_template_param=str(d.get("markdown_template_param", "content") or "content").strip(),
+            keyboard_template_id=str(d.get("keyboard_template_id", "") or "").strip(),
+            auto_enter=bool(d.get("auto_enter", True)),
+            fallback_cooldown_seconds=max(0, int(d.get("fallback_cooldown_seconds", 1800) or 0)),
+        )
+
+
+@dataclass
+class BotReply:
+    """指令回覆對象，可同時攜帶純文本/Markdown 內容與 QQ 內嵌按鈕結構。"""
+    text: str
+    keyboard: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1104,17 +1144,20 @@ class QQAPIError(RuntimeError):
 class QQBotClient:
     def __init__(self, app_id: str, app_secret: str,
                  api_base: str = API_BASE_URL, token_url: str = TOKEN_URL,
-                 timeout: int = 15):
+                 timeout: int = 15,
+                 keyboard_config: KeyboardConfig | None = None):
         self.app_id = app_id
         self.app_secret = app_secret
         self.api_base = api_base.rstrip("/")
         self.token_url = token_url
         self.timeout = timeout
+        self.keyboard_config: KeyboardConfig = keyboard_config or KeyboardConfig(enabled=False)
         self.session = requests.Session()
         self._token: str = ""
         self._token_expire_at: float = 0.0
         self._token_lock = threading.Lock()
         self._seq_cache = TTLCache(maxsize=4096, ttl=3700.0)
+        self._kb_disabled_until: float = 0.0
 
     def get_access_token(self, force_refresh: bool = False) -> str:
         now = time.monotonic()
@@ -1205,9 +1248,77 @@ class QQBotClient:
             out += "\n(提示: 網盤域名尚未加入 QQ 開放平台 URL 白名單，請手動補上 https:// 訪問)"
         return out
 
+    def _build_markdown_payload(self, content: str) -> dict[str, Any]:
+        tpl_id = self.keyboard_config.markdown_template_id
+        if tpl_id:
+            param_key = self.keyboard_config.markdown_template_param or "content"
+            # QQ Markdown 模板參數不允許裸 \n（會觸發 40034009），需轉為 \r
+            tpl_val = content.replace("\r\n", "\r").replace("\n", "\r")
+            return {
+                "custom_template_id": tpl_id,
+                "params": [{"key": param_key, "values": [tpl_val]}],
+            }
+        return {"content": content}
+
+    def _build_keyboard_payload(self, keyboard: dict[str, Any]) -> dict[str, Any]:
+        kb_tpl_id = self.keyboard_config.keyboard_template_id
+        if kb_tpl_id:
+            return {"id": kb_tpl_id}
+        return keyboard
+
+    def _is_keyboard_permission_error(self, exc: QQAPIError) -> bool:
+        if exc.err_code in (304036, 50056, 50037, 40054005, 11253, 40034029, 305007):
+            return True
+        low = (exc.api_message or "").lower()
+        return any(k in low for k in ("permission", "not allow", "markdown", "keyboard", "權限", "权限"))
+
     def _send_with_fallback(self, endpoint: str, content: str,
                             msg_id: str | None = None,
-                            event_id: str | None = None) -> dict[str, Any]:
+                            event_id: str | None = None,
+                            keyboard: dict[str, Any] | None = None) -> dict[str, Any]:
+        use_kb = (
+            keyboard is not None
+            and self.keyboard_config.enabled
+            and time.monotonic() >= self._kb_disabled_until
+        )
+        if use_kb and keyboard is not None:
+            md_payload: dict[str, Any] = {
+                "msg_type": 2,
+                "markdown": self._build_markdown_payload(content),
+                "keyboard": self._build_keyboard_payload(keyboard),
+            }
+            if msg_id:
+                md_payload["msg_id"] = msg_id
+                md_payload["msg_seq"] = self._seq_cache.next_seq(msg_id)
+            elif event_id:
+                md_payload["event_id"] = event_id
+            try:
+                return self._post_openapi(endpoint, md_payload)
+            except QQAPIError as exc:
+                if exc.err_code in (304003, 1100101):
+                    sanitized = self.sanitize_links_for_qq(content)
+                    if sanitized != content:
+                        LOG.warning("Markdown 按鈕消息觸發 URL 限制 (err_code=%d)，降級鏈接格式重試", exc.err_code)
+                        md_payload["markdown"] = self._build_markdown_payload(sanitized)
+                        if msg_id:
+                            md_payload["msg_seq"] = self._seq_cache.next_seq(msg_id)
+                        try:
+                            return self._post_openapi(endpoint, md_payload)
+                        except QQAPIError as exc2:
+                            exc = exc2
+                if self._is_keyboard_permission_error(exc) and self.keyboard_config.fallback_cooldown_seconds > 0:
+                    self._kb_disabled_until = time.monotonic() + self.keyboard_config.fallback_cooldown_seconds
+                    LOG.warning(
+                        "QQ 平台拒絕了 Markdown/按鈕消息 (err_code=%d, msg=%s)，自動降級為純文本發送"
+                        "（將在 %ds 內暫停發送按鈕；如需開啟請在 QQ 開放平台申請 Markdown/按鈕權限或配置模板 ID）",
+                        exc.err_code, exc.api_message, self.keyboard_config.fallback_cooldown_seconds,
+                    )
+                else:
+                    LOG.warning(
+                        "發送 Markdown/按鈕消息失敗 (err_code=%d, msg=%s)，自動降級為純文本重試",
+                        exc.err_code, exc.api_message,
+                    )
+
         payload: dict[str, Any] = {"msg_type": 0, "content": content}
         if msg_id:
             payload["msg_id"] = msg_id
@@ -1230,19 +1341,35 @@ class QQBotClient:
             raise
 
     def reply_group(self, group_openid: str, content: str,
-                    msg_id: str | None = None, event_id: str | None = None) -> dict[str, Any]:
+                    msg_id: str | None = None, event_id: str | None = None,
+                    keyboard: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._send_with_fallback(
-            f"/v2/groups/{group_openid}/messages", content, msg_id=msg_id, event_id=event_id
+            f"/v2/groups/{group_openid}/messages", content,
+            msg_id=msg_id, event_id=event_id, keyboard=keyboard,
         )
 
     def reply_c2c(self, user_openid: str, content: str,
-                  msg_id: str | None = None, event_id: str | None = None) -> dict[str, Any]:
+                  msg_id: str | None = None, event_id: str | None = None,
+                  keyboard: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._send_with_fallback(
-            f"/v2/users/{user_openid}/messages", content, msg_id=msg_id, event_id=event_id
+            f"/v2/users/{user_openid}/messages", content,
+            msg_id=msg_id, event_id=event_id, keyboard=keyboard,
         )
 
     def reply_channel(self, channel_id: str, content: str,
-                      msg_id: str | None = None) -> dict[str, Any]:
+                      msg_id: str | None = None,
+                      keyboard: dict[str, Any] | None = None) -> dict[str, Any]:
+        if keyboard is not None and self.keyboard_config.enabled and time.monotonic() >= self._kb_disabled_until:
+            md_payload: dict[str, Any] = {
+                "markdown": self._build_markdown_payload(content),
+                "keyboard": self._build_keyboard_payload(keyboard),
+            }
+            if msg_id:
+                md_payload["msg_id"] = msg_id
+            try:
+                return self._post_openapi(f"/channels/{channel_id}/messages", md_payload)
+            except QQAPIError as exc:
+                LOG.warning("頻道 Markdown/按鈕消息發送失敗 (err_code=%d)，降級純文本重試", exc.err_code)
         payload: dict[str, Any] = {"content": content}
         if msg_id:
             payload["msg_id"] = msg_id
@@ -1333,7 +1460,8 @@ class AnimeBotHandler:
                  whitelist: WhitelistManager | None = None,
                  quota: TaskQuotaManager | None = None,
                  notifier: UpdateNotifier | None = None,
-                 history: DownloadHistoryStore | None = None):
+                 history: DownloadHistoryStore | None = None,
+                 keyboard_config: KeyboardConfig | None = None):
         self.spider = spider
         self.page_size = page_size
         self.cloudreve = cloudreve
@@ -1341,11 +1469,99 @@ class AnimeBotHandler:
         self.quota = quota
         self.notifier = notifier
         self.history = history
+        self.keyboard_config = keyboard_config or KeyboardConfig()
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
         self._task_titles = TTLCache(maxsize=512, ttl=86400.0)
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
         self._watching_tasks: set[str] = set()
+
+    def _get_session(self, session_key: str, ctx: CommandContext) -> SearchSession | None:
+        """優先讀取用戶自己的搜索會話；群聊中點擊他人搜索的翻頁/下載按鈕時回退到本群最新會話。"""
+        sess: SearchSession | None = self.sessions.get(session_key)
+        if sess is None and ctx.group_id:
+            sess = self.sessions.get(f"group_latest:{ctx.group_id.strip().upper()}")
+        return sess
+
+    def _save_session(self, session_key: str, sess: SearchSession, ctx: CommandContext) -> None:
+        self.sessions.set(session_key, sess)
+        if ctx.group_id:
+            self.sessions.set(f"group_latest:{ctx.group_id.strip().upper()}", sess)
+
+    def _make_cmd_button(self, btn_id: str, label: str, data: str, *,
+                         style: int = 0, visited_label: str | None = None) -> dict[str, Any]:
+        return {
+            "id": btn_id,
+            "render_data": {
+                "label": label,
+                "visited_label": visited_label or label,
+                "style": style,
+            },
+            "action": {
+                "type": 2,
+                "permission": {"type": 2},
+                "data": data,
+                "enter": self.keyboard_config.auto_enter,
+                "unsupport_tips": f"當前 QQ 版本暫不支持按鈕，請直接回覆「{data}」",
+            },
+        }
+
+    def _build_page_keyboard(self, sess: SearchSession, page: int, total_pages: int,
+                             start: int, end: int) -> dict[str, Any] | None:
+        """構建搜索結果頁的 QQ 內嵌按鈕（翻頁 + 簡繁切換 + 快捷下載，嚴格控制在 5 行×5 列以內）。"""
+        rows: list[dict[str, Any]] = []
+        if total_pages > 1:
+            nav_btns: list[dict[str, Any]] = []
+            if page > 1:
+                nav_btns.append(self._make_cmd_button(
+                    f"prev_{page - 1}", f"⬅️ 上一頁 ({page - 1}/{total_pages})", f"p{page - 1}",
+                    style=1 if page == total_pages else 0,
+                ))
+            if page == total_pages and total_pages > 2:
+                nav_btns.append(self._make_cmd_button("first_1", "⏮️ 回首頁", "p1", style=0))
+            if page < total_pages:
+                nav_btns.append(self._make_cmd_button(
+                    f"next_{page + 1}", f"下一頁 ({page + 1}/{total_pages}) ➡️", f"p{page + 1}",
+                    style=1,
+                ))
+            if nav_btns:
+                rows.append({"buttons": nav_btns})
+
+        if sess.raw_torrents:
+            rows.append({
+                "buttons": [
+                    self._make_cmd_button("sub_chs", "簡體", "簡體", style=0),
+                    self._make_cmd_button("sub_cht", "繁體", "繁體", style=0),
+                    self._make_cmd_button("sub_all", "全部字幕", "全部字幕", style=0),
+                ]
+            })
+
+        if self.cloudreve is not None and end > start:
+            dl_btns = [
+                self._make_cmd_button(f"dl_{idx}", f"⬇️ #{idx}", f"下載 #{idx}", style=0)
+                for idx in range(start + 1, min(end + 1, start + 6))
+            ]
+            if dl_btns:
+                rows.append({"buttons": dl_btns})
+
+        if not rows:
+            return None
+        return {"content": {"rows": rows[:5]}}
+
+    def _build_tasks_keyboard(self, has_active: bool) -> dict[str, Any] | None:
+        if not has_active:
+            return None
+        return {
+            "content": {
+                "rows": [
+                    {
+                        "buttons": [
+                            self._make_cmd_button("refresh_tasks", "🔄 刷新進度", "進度", style=1),
+                        ]
+                    }
+                ]
+            }
+        }
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -1419,7 +1635,7 @@ class AnimeBotHandler:
                 keywords.append(tok)
         return keywords, include, exclude
 
-    def format_page(self, sess: SearchSession, page: int) -> str:
+    def format_page_reply(self, sess: SearchSession, page: int) -> BotReply:
         total = len(sess.torrents)
         if total == 0:
             lines = [f"未找到與「{sess.label}」匹配的資源。"]
@@ -1433,7 +1649,8 @@ class AnimeBotHandler:
                 for b in sess.bangumis[:5]:
                     lines.append(f"  [{b.id}] {b.title}")
                 lines.append("可發送「番劇 <ID>」嘗試按番劇 RSS 獲取。")
-            return "\n".join(lines)
+            kb = self._build_page_keyboard(sess, 1, 1, 0, 0) if sess.raw_torrents else None
+            return BotReply("\n".join(lines), keyboard=kb)
 
         total_pages = (total + self.page_size - 1) // self.page_size
         page = max(1, min(page, total_pages))
@@ -1469,10 +1686,14 @@ class AnimeBotHandler:
                 lines.append(f"    {self.short_magnet(t)}")
 
         if total_pages > 1:
-            lines.append("\n💡 回覆「下一頁」/「p頁碼」翻頁，回覆「#序號」看詳情，回覆「下載 #序號」推送網盤離線下載。")
+            lines.append("\n💡 點擊下方按鈕或回覆「下一頁」/「p頁碼」翻頁，回覆「#序號」看詳情，回覆「下載 #序號」離線下載。")
         elif self.cloudreve:
             lines.append("\n💡 回覆「下載 #序號」可推送到 Cloudreve 離線下載並自動回傳分享鏈接。")
-        return "\n".join(lines)
+        kb = self._build_page_keyboard(sess, page, total_pages, start, end)
+        return BotReply("\n".join(lines), keyboard=kb)
+
+    def format_page(self, sess: SearchSession, page: int) -> str:
+        return self.format_page_reply(sess, page).text
 
     def format_item_detail(self, sess: SearchSession, indices: list[int]) -> str:
         if not sess.torrents:
@@ -1865,7 +2086,7 @@ class AnimeBotHandler:
         m_num = re.fullmatch(r"#?(\d+)", target_arg)
         if m_num:
             idx = int(m_num.group(1))
-            sess: SearchSession | None = self.sessions.get(session_key)
+            sess: SearchSession | None = self._get_session(session_key, ctx)
             if not sess or not sess.torrents:
                 return "暫無搜索記錄，請先搜索番劇後再發送「下載 #序號」，或直接發送「下載 magnet:?xt=...」。"
             if idx < 1 or idx > len(sess.torrents):
@@ -1937,14 +2158,14 @@ class AnimeBotHandler:
             f"下載完成後將自動建立分享鏈接並回覆（發送「進度」或「進度 {task_id}」可查看實時狀態）。"
         )
 
-    def _handle_list_tasks(self, ctx: CommandContext | None = None) -> str:
+    def _handle_list_tasks_reply(self, ctx: CommandContext | None = None) -> BotReply:
         if not self.cloudreve:
-            return "尚未配置 Cloudreve 網盤。"
+            return BotReply("尚未配置 Cloudreve 網盤。")
         try:
             active = self.cloudreve.list_tasks(category="downloading", page_size=50)
             done = self.cloudreve.list_tasks(category="downloaded", page_size=10)
         except Exception as exc:
-            return f"查詢 Cloudreve 離線任務失敗：{exc}"
+            return BotReply(f"查詢 Cloudreve 離線任務失敗：{exc}")
 
         scope = self._quota_scope(ctx) if ctx else ""
         group_tids: set[str] = set()
@@ -2040,7 +2261,10 @@ class AnimeBotHandler:
             lines.append("\n（暫無歷史離線任務記錄）")
 
         lines.append("\n💡 「進度 <任務ID>」看詳情 ｜ 「分享 <任務ID>」建分享 ｜ 「取消 <任務ID>」取消任務")
-        return "\n".join(lines)
+        return BotReply("\n".join(lines), keyboard=self._build_tasks_keyboard(bool(enriched)))
+
+    def _handle_list_tasks(self, ctx: CommandContext | None = None) -> str:
+        return self._handle_list_tasks_reply(ctx).text
 
     def _handle_task_detail(self, task_id: str, ctx: CommandContext) -> str:
         if not self.cloudreve:
@@ -2372,6 +2596,17 @@ class AnimeBotHandler:
     def handle_command(self, session_key: str, raw_content: str,
                        reply_fn: Callable[[str], Any] | None = None,
                        ctx: CommandContext | None = None) -> str:
+        return self.handle_command_reply(session_key, raw_content, reply_fn=reply_fn, ctx=ctx).text
+
+    def handle_command_reply(self, session_key: str, raw_content: str,
+                             reply_fn: Callable[[str], Any] | None = None,
+                             ctx: CommandContext | None = None) -> BotReply:
+        res = self._dispatch_command(session_key, raw_content, reply_fn=reply_fn, ctx=ctx)
+        return res if isinstance(res, BotReply) else BotReply(res)
+
+    def _dispatch_command(self, session_key: str, raw_content: str,
+                          reply_fn: Callable[[str], Any] | None = None,
+                          ctx: CommandContext | None = None) -> BotReply | str:
         text = self.clean_query_text(raw_content)
         context = ctx or CommandContext()
 
@@ -2436,7 +2671,7 @@ class AnimeBotHandler:
             arg_tid = (m_tasks.group(1) or "").strip()
             if arg_tid and arg_tid.lower() not in ("list", "all", "列表", "全部"):
                 return self._handle_task_detail(arg_tid, context)
-            return self._handle_list_tasks(context)
+            return self._handle_list_tasks_reply(context)
 
         m_share = re.fullmatch(r"/?(?:分享|share)\s+([A-Za-z0-9_-]+)", text, re.IGNORECASE)
         if m_share:
@@ -2448,28 +2683,28 @@ class AnimeBotHandler:
 
         # 1) 分頁指令：下一頁 / 上一頁 / p2 / 頁 2
         if text in ("下一頁", "下一页", "next", "/next"):
-            sess: SearchSession | None = self.sessions.get(session_key)
+            sess: SearchSession | None = self._get_session(session_key, context)
             if not sess:
                 return "暫無搜索記錄，請先發送番劇名稱搜索。"
-            return self.format_page(sess, sess.page + 1)
+            return self.format_page_reply(sess, sess.page + 1)
 
         if text in ("上一頁", "上一页", "prev", "/prev"):
-            sess = self.sessions.get(session_key)
+            sess = self._get_session(session_key, context)
             if not sess:
                 return "暫無搜索記錄，請先發送番劇名稱搜索。"
-            return self.format_page(sess, sess.page - 1)
+            return self.format_page_reply(sess, sess.page - 1)
 
         m_page = re.fullmatch(r"/?(?:p|page|頁|页)\s*(\d+)", text, re.IGNORECASE)
         if m_page:
-            sess = self.sessions.get(session_key)
+            sess = self._get_session(session_key, context)
             if not sess:
                 return "暫無搜索記錄，請先發送番劇名稱搜索。"
-            return self.format_page(sess, int(m_page.group(1)))
+            return self.format_page_reply(sess, int(m_page.group(1)))
 
         # 2) 單條/多條磁力詳情：#1 / #1 #2 / 磁力 1
         m_pick = re.fullmatch(r"/?(?:磁力|magnet|#)\s*([#\d\s,，]+)", text, re.IGNORECASE)
         if m_pick:
-            sess = self.sessions.get(session_key)
+            sess = self._get_session(session_key, context)
             if not sess:
                 return "暫無搜索記錄，請先發送番劇名稱搜索。"
             nums = [int(n) for n in re.findall(r"\d+", text)]
@@ -2480,7 +2715,7 @@ class AnimeBotHandler:
         # 2.4) 單獨切換簡繁字幕（如「簡體」「繁體」「chs」「cht」「全部字幕」）：即時篩選上次搜索結果
         scope = self._quota_scope(context)
         if re.fullmatch(r"/?(?:全部字幕|不限字幕|重置字幕|all\s*sub)", text, re.IGNORECASE):
-            prev_sub: SearchSession | None = self.sessions.get(session_key)
+            prev_sub: SearchSession | None = self._get_session(session_key, context)
             if not prev_sub or not (prev_sub.raw_torrents or prev_sub.torrents):
                 return "暫無搜索記錄，請先搜索番劇。"
             base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
@@ -2492,12 +2727,12 @@ class AnimeBotHandler:
                 subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
                 scope_id=scope, cached_records=cached,
             )
-            self.sessions.set(session_key, sess)
-            return self.format_page(sess, 1)
+            self._save_session(session_key, sess, context)
+            return self.format_page_reply(sess, 1)
 
         sub_only = normalize_subtitle(text.lstrip("/"))
         if sub_only is not None:
-            prev_sub = self.sessions.get(session_key)
+            prev_sub = self._get_session(session_key, context)
             if not prev_sub or not (prev_sub.raw_torrents or prev_sub.torrents):
                 return f"暫無搜索記錄，請直接發送「番劇名 {SUBTITLE_LABELS[sub_only]}」進行搜索。"
             base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
@@ -2511,15 +2746,15 @@ class AnimeBotHandler:
                 subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
                 scope_id=scope, cached_records=cached,
             )
-            self.sessions.set(session_key, sess)
-            return self.format_page(sess, 1)
+            self._save_session(session_key, sess, context)
+            return self.format_page_reply(sess, 1)
 
         # 2.5) 單獨發送集數（如「第5集」「ep5」「第5集 簡體」）：在當前用戶上次搜索的番劇中篩選指定集數
         ep_only_tokens, ep_only_inc, ep_only_exc = self.split_filters(text.split())
         ep_rem, ep_only = self.extract_episode_from_tokens(ep_only_tokens)
         ep_rem, ep_only_sub = self.extract_subtitle_from_tokens(ep_rem)
         if ep_only is not None and not ep_rem:
-            prev: SearchSession | None = self.sessions.get(session_key)
+            prev: SearchSession | None = self._get_session(session_key, context)
             if not prev or (not prev.base_keyword and prev.bangumi_id is None):
                 return f"暫無最近的番劇搜索記錄，請直接發送「番劇名 第{ep_only}集」進行搜索。"
             try:
@@ -2554,8 +2789,8 @@ class AnimeBotHandler:
                 base_label=base_label, raw_torrents=raw_torrents,
                 scope_id=scope, cached_records=cached,
             )
-            self.sessions.set(session_key, sess)
-            return self.format_page(sess, 1)
+            self._save_session(session_key, sess, context)
+            return self.format_page_reply(sess, 1)
 
         # 3) 列出番劇下的字幕組：字幕組 3821
         m_sg = re.fullmatch(r"/?(?:字幕組|字幕组|subgroups?|sg)\s+(\d+)", text, re.IGNORECASE)
@@ -2605,8 +2840,8 @@ class AnimeBotHandler:
                 base_label=base_label, raw_torrents=raw_torrents,
                 scope_id=scope,
             )
-            self.sessions.set(session_key, sess)
-            return self.format_page(sess, 1)
+            self._save_session(session_key, sess, context)
+            return self.format_page_reply(sess, 1)
 
         # 5) 關鍵字搜索：支持「搜 xxx [第5集/ep5] [簡體/繁體]」或直接發送「番劇名 [第5集] [簡體/繁體]」
         m_search = re.match(r"^/?(?:搜索?|search|s|find|番)\s+(.+)$", text, re.IGNORECASE)
@@ -2651,8 +2886,8 @@ class AnimeBotHandler:
             base_keyword=keyword, base_label=base_label, raw_torrents=raw_torrents,
             scope_id=scope, cached_records=cached_records,
         )
-        self.sessions.set(session_key, sess)
-        return self.format_page(sess, 1)
+        self._save_session(session_key, sess, context)
+        return self.format_page_reply(sess, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -2671,7 +2906,9 @@ class QQBotWebhookApp:
             raise ValueError("必須配置 app_id 與 app_secret（可通過環境變數 QQ_BOT_APP_ID / QQ_BOT_SECRET 或 config.json 設置）")
         self.config = config
         self.signer = QQBotSigner(config.app_secret)
-        self.client = client or QQBotClient(config.app_id, config.app_secret)
+        self.client = client or QQBotClient(config.app_id, config.app_secret, keyboard_config=config.keyboard)
+        if client is not None:
+            self.client.keyboard_config = config.keyboard
         self.spider = spider or MikanSpider(base_url=config.mikan_base_url, proxy=config.proxy)
         if cloudreve is not None:
             self.cloudreve: CloudreveClient | None = cloudreve
@@ -2709,6 +2946,7 @@ class QQBotWebhookApp:
             self.spider, page_size=config.page_size,
             cloudreve=self.cloudreve, whitelist=self.whitelist,
             quota=self.quota, notifier=self.notifier, history=self.history,
+            keyboard_config=config.keyboard,
         )
         self.dedup = TTLCache(maxsize=4096, ttl=3600.0)
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="qqbot-worker")
@@ -2798,8 +3036,8 @@ class QQBotWebhookApp:
                 ctx = CommandContext(user_id=member_openid, group_id=group_openid, mentioned_ids=mentioned_ids)
                 LOG.info("收到群消息 [%s] group=%s user=%s content=%r", event_type, group_openid, member_openid, content)
                 reply_fn = lambda text, gid=group_openid, mid=(msg_id or None): self.client.reply_group(gid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                reply_fn(reply_text)
+                bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
+                self.client.reply_group(group_openid, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
 
             elif event_type == "C2C_MESSAGE_CREATE":
                 user_openid = str(author.get("user_openid") or author.get("id") or "")
@@ -2809,8 +3047,8 @@ class QQBotWebhookApp:
                 ctx = CommandContext(user_id=user_openid)
                 LOG.info("收到單聊消息 user=%s content=%r", user_openid, content)
                 reply_fn = lambda text, uid=user_openid, mid=(msg_id or None): self.client.reply_c2c(uid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                reply_fn(reply_text)
+                bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
+                self.client.reply_c2c(user_openid, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
 
             elif event_type == "AT_MESSAGE_CREATE":
                 channel_id = str(d.get("channel_id", ""))
@@ -2821,8 +3059,8 @@ class QQBotWebhookApp:
                 ctx = CommandContext(user_id=user_id, channel_id=channel_id)
                 LOG.info("收到頻道@消息 channel=%s user=%s content=%r", channel_id, user_id, content)
                 reply_fn = lambda text, cid=channel_id, mid=(msg_id or None): self.client.reply_channel(cid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                reply_fn(reply_text)
+                bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
+                self.client.reply_channel(channel_id, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
 
             elif event_type == "GROUP_ADD_ROBOT":
                 group_openid = str(d.get("group_openid", ""))
