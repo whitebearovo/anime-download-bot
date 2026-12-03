@@ -317,6 +317,50 @@ def filter_by_episode(items: list[Torrent], episode: int,
     return exact + batch
 
 
+_SUB_CHS_RE = re.compile(
+    r"[简簡]|(?<![A-Za-z0-9])(?:CHS|JPSC|SC|GB|ZH[-_]?CN|ZH[-_]?HANS)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SUB_CHT_RE = re.compile(
+    r"繁|(?<![A-Za-z0-9])(?:CHT|JPTC|TC|BIG5|ZH[-_]?TW|ZH[-_]?HK|ZH[-_]?HANT)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+SUBTITLE_LABELS = {"chs": "簡體", "cht": "繁體"}
+
+
+def normalize_subtitle(val: str) -> str | None:
+    """將用戶輸入的簡繁標記歸一化為 'chs' 或 'cht'，不識別返回 None。"""
+    s = (val or "").strip().lower()
+    if s in ("chs", "sc", "gb", "简", "簡", "简体", "簡體", "简中", "簡中", "简日", "簡日", "简体字幕", "簡體字幕"):
+        return "chs"
+    if s in ("cht", "tc", "big5", "繁", "繁体", "繁體", "繁中", "繁日", "繁体字幕", "繁體字幕"):
+        return "cht"
+    return None
+
+
+def match_subtitle(title: str, sub: str) -> bool:
+    """
+    判斷資源標題是否包含指定中文字幕：
+      sub='chs'：匹配簡體 / 簡中 / 簡日 / 簡繁 / CHS / JPSC / SC / GB / ZH-CN
+      sub='cht'：匹配繁體 / 繁中 / 繁日 / 簡繁 / CHT / JPTC / TC / BIG5 / ZH-TW / ZH-HK
+    """
+    norm = normalize_subtitle(sub)
+    if norm == "chs":
+        return bool(_SUB_CHS_RE.search(title or ""))
+    if norm == "cht":
+        return bool(_SUB_CHT_RE.search(title or ""))
+    return True
+
+
+def filter_by_subtitle(items: list[Torrent], sub: str | None) -> list[Torrent]:
+    """按簡體 ('chs') 或繁體 ('cht') 篩選資源，保留原有排序。"""
+    norm = normalize_subtitle(sub or "")
+    if not norm:
+        return list(items)
+    return [t for t in items if match_subtitle(t.title, norm)]
+
+
 def filter_torrents(items: list[Torrent], include: list[str],
                     exclude: list[str]) -> list[Torrent]:
     def ok(t: Torrent) -> bool:
@@ -333,6 +377,8 @@ def main() -> None:
     p.add_argument("--subgroup", type=int, help="字幕組 ID，配合 --bangumi")
     p.add_argument("--ep", "--episode", type=int, dest="episode",
                    help="按指定集數過濾（如 --ep 5）")
+    p.add_argument("--sub", "--subtitle", dest="subtitle",
+                   help="篩選字幕語言：chs/簡體 或 cht/繁體")
     p.add_argument("--list-subgroups", action="store_true",
                    help="列出 --bangumi 下的字幕組")
     p.add_argument("--include", action="append", default=[],
@@ -368,6 +414,8 @@ def main() -> None:
     else:
         p.error("請提供搜索關鍵字或 --bangumi")
 
+    if args.subtitle:
+        torrents = filter_by_subtitle(torrents, args.subtitle)
     torrents = filter_torrents(torrents, args.include, args.exclude)
     if args.limit:
         torrents = torrents[: args.limit]

@@ -18,16 +18,19 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, normalize_cloudreve_uri
-from mikan_spider import Bangumi, SearchResult, Torrent, filter_by_episode, match_episode
+from mikan_spider import Bangumi, SearchResult, Torrent, filter_by_episode, match_episode, match_subtitle
 from qq_bot import (
     AnimeBotHandler,
     BotConfig,
+    BuildInfo,
     CommandContext,
     QQBotClient,
     QQBotSigner,
     QQBotWebhookApp,
     TaskLimitsConfig,
     TaskQuotaManager,
+    UpdateNotifier,
+    UpdateNotifyConfig,
     WhitelistManager,
     create_server,
 )
@@ -803,6 +806,99 @@ class TaskQuotaTest(unittest.TestCase):
         r4 = handler.handle_command("ep_sess", "番剧 3821 第1集")
         self.assertIn("番劇#3821 第1集", r4)
         self.assertIn("[01]", r4)
+
+    def test_09_update_notifier_restart_dedup_and_commands(self) -> None:
+        class _StubQQClient:
+            def __init__(self) -> None:
+                self.group_msgs: list[tuple[str, str]] = []
+                self.c2c_msgs: list[tuple[str, str]] = []
+
+            def reply_group(self, gid: str, text: str, **kwargs) -> dict:
+                self.group_msgs.append((gid, text))
+                return {"id": "OK"}
+
+            def reply_c2c(self, uid: str, text: str, **kwargs) -> dict:
+                self.c2c_msgs.append((uid, text))
+                return {"id": "OK"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "last_notified_commit.json"
+            wl = WhitelistManager(enabled=True, admin_ids=["ADM_1"], storage_path=None, initial_groups=["GRP_WL_1"])
+            stub_qq = _StubQQClient()
+            cfg = UpdateNotifyConfig(enabled=True, notify_whitelisted_groups=True, state_file=str(state_path))
+
+            # 1. 首次启动（Commit v1）：应自动推送到白名单群并保存状态
+            info_v1 = BuildInfo(sha="1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", message="feat: add episode search", committed_at="2026-12-03T19:45:00+08:00")
+            notifier1 = UpdateNotifier(cfg, stub_qq, whitelist=wl, build_info=info_v1)  # type: ignore[arg-type]
+            sent, _ = notifier1.notify_if_updated()
+            self.assertTrue(sent)
+            self.assertEqual(len(stub_qq.group_msgs), 1)
+            self.assertEqual(stub_qq.group_msgs[0][0], "GRP_WL_1")
+            self.assertIn("1111111", stub_qq.group_msgs[0][1])
+            self.assertIn("feat: add episode search", stub_qq.group_msgs[0][1])
+
+            # 2. 同版本重启（仍是 Commit v1）：不应重复推送
+            notifier1_again = UpdateNotifier(cfg, stub_qq, whitelist=wl, build_info=info_v1)  # type: ignore[arg-type]
+            sent2, _ = notifier1_again.notify_if_updated()
+            self.assertFalse(sent2)
+            self.assertEqual(len(stub_qq.group_msgs), 1)
+
+            # 3. 更新为新版本（Commit v2）后重启：应推送新版本更新内容
+            info_v2 = BuildInfo(sha="2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", message="feat: add update notifier", committed_at="2026-12-03T19:50:00+08:00")
+            notifier2 = UpdateNotifier(cfg, stub_qq, whitelist=wl, build_info=info_v2)  # type: ignore[arg-type]
+            sent3, _ = notifier2.notify_if_updated()
+            self.assertTrue(sent3)
+            self.assertEqual(len(stub_qq.group_msgs), 2)
+            self.assertIn("2222222", stub_qq.group_msgs[1][1])
+            self.assertIn("feat: add update notifier", stub_qq.group_msgs[1][1])
+
+            # 4. 指令测试：普通成员可查「版本」但不能「推送更新提醒」；管理员可手动触发
+            handler = AnimeBotHandler(FakeSpider(), whitelist=wl, notifier=notifier2)
+            u_ctx = CommandContext(user_id="USER_1", group_id="GRP_WL_1")
+            a_ctx = CommandContext(user_id="ADM_1", group_id="GRP_WL_1")
+            self.assertIn("2222222", handler.handle_command("s", "版本", ctx=u_ctx))
+            self.assertIn("僅管理員", handler.handle_command("s", "推送更新提醒", ctx=u_ctx))
+            self.assertIn("已推送更新提醒", handler.handle_command("s", "推送更新提醒", ctx=a_ctx))
+            self.assertEqual(len(stub_qq.group_msgs), 3)
+
+    def test_10_subtitle_chs_cht_filtering_and_switching(self) -> None:
+        # 1. 简繁标签识别与误匹配防护
+        self.assertTrue(match_subtitle("[喵萌奶茶屋][葬送的芙莉莲][05][简日双语]", "chs"))
+        self.assertFalse(match_subtitle("[喵萌奶茶屋][葬送的芙莉莲][05][简日双语]", "cht"))
+        self.assertTrue(match_subtitle("[Nekomoe kissaten][05][JPTC][1080p]", "cht"))
+        self.assertFalse(match_subtitle("[Nekomoe kissaten][05][JPTC][1080p]", "chs"))
+        self.assertTrue(match_subtitle("[爱恋字幕社][05][GB][MP4]", "chs"))
+        self.assertTrue(match_subtitle("[7³ACG] 葬送的芙莉莲 [简繁字幕]", "chs"))
+        self.assertTrue(match_subtitle("[7³ACG] 葬送的芙莉莲 [简繁字幕]", "cht"))
+        # 文件大小 48GB 不应被误判为 GB 简体标签
+        self.assertFalse(match_subtitle("[RAW] Anime BDRip 48GB 1080p", "chs"))
+
+        # 2. 机器人指令：内联简繁搜索 + 会话内即时切换 繁体 <-> 简体 <-> 全部字幕
+        handler = AnimeBotHandler(FakeSpider(), page_size=10)
+        r_all = handler.handle_command("sub_sess", "葬送的芙莉莲")
+        self.assertIn("共 8 條", r_all)
+
+        # FakeSpider 中 7 条为「簡日雙語」，1 条为「繁日」
+        r_cht = handler.handle_command("sub_sess", "繁体")
+        self.assertIn("[繁體]", r_cht)
+        self.assertIn("共 1 條", r_cht)
+        self.assertIn("LoliHouse", r_cht)
+
+        # 从「繁体」直接切回「简体」，应基于原始结果筛选出 7 条而非交集为空
+        r_chs = handler.handle_command("sub_sess", "简体")
+        self.assertIn("[簡體]", r_chs)
+        self.assertIn("共 7 條", r_chs)
+        self.assertNotIn("LoliHouse", r_chs)
+
+        # 发送「全部字幕」恢复全部 8 条
+        r_reset = handler.handle_command("sub_sess", "全部字幕")
+        self.assertIn("共 8 條", r_reset)
+
+        # 组合搜索：番名 + 集数 + 简体
+        r_combo = handler.handle_command("sub_sess", "葬送的芙莉莲 第5集 简体")
+        self.assertIn("第5集 [簡體]", r_combo)
+        self.assertIn("共 1 條", r_combo)
+        self.assertIn("[05]", r_combo)
 
 
 if __name__ == "__main__":

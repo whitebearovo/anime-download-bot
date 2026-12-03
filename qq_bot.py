@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -34,7 +35,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, format_size, normalize_cloudreve_uri
-from mikan_spider import Bangumi, MikanSpider, Torrent, filter_by_episode, filter_torrents
+from mikan_spider import (
+    SUBTITLE_LABELS,
+    Bangumi,
+    MikanSpider,
+    Torrent,
+    filter_by_episode,
+    filter_by_subtitle,
+    filter_torrents,
+    normalize_subtitle,
+)
 
 LOG = logging.getLogger("qq_bot")
 
@@ -79,6 +89,7 @@ class BotConfig:
     allowed_groups: list[str] = field(default_factory=list)
     allowed_users: list[str] = field(default_factory=list)
     task_limits: "TaskLimitsConfig" = field(default_factory=lambda: TaskLimitsConfig())
+    update_notify: "UpdateNotifyConfig" = field(default_factory=lambda: UpdateNotifyConfig())
     cloudreve: CloudreveConfig = field(default_factory=CloudreveConfig)
 
     @classmethod
@@ -123,6 +134,14 @@ class BotConfig:
         if os.getenv("QQ_BOT_ADMIN_BYPASS_LIMIT") is not None:
             tl_raw["admin_bypass"] = os.getenv("QQ_BOT_ADMIN_BYPASS_LIMIT", "true").strip().lower() in ("1", "true", "yes", "on")
 
+        un_raw = dict(data.get("update_notify") or {})
+        if os.getenv("QQ_BOT_UPDATE_NOTIFY") is not None:
+            un_raw["enabled"] = os.getenv("QQ_BOT_UPDATE_NOTIFY", "true").strip().lower() in ("1", "true", "yes", "on")
+        if os.getenv("QQ_BOT_NOTIFY_GROUPS"):
+            un_raw["notify_groups"] = [x.strip() for x in os.getenv("QQ_BOT_NOTIFY_GROUPS", "").split(",") if x.strip()]
+        if os.getenv("QQ_BOT_NOTIFY_USERS"):
+            un_raw["notify_users"] = [x.strip() for x in os.getenv("QQ_BOT_NOTIFY_USERS", "").split(",") if x.strip()]
+
         return cls(
             app_id=str(os.getenv("QQ_BOT_APP_ID", data.get("app_id", ""))).strip(),
             app_secret=str(os.getenv("QQ_BOT_SECRET", data.get("app_secret", ""))).strip(),
@@ -144,8 +163,212 @@ class BotConfig:
             allowed_groups=[str(x).strip() for x in (data.get("allowed_groups") or []) if str(x).strip()],
             allowed_users=[str(x).strip() for x in (data.get("allowed_users") or []) if str(x).strip()],
             task_limits=TaskLimitsConfig.from_dict(tl_raw),
+            update_notify=UpdateNotifyConfig.from_dict(un_raw),
             cloudreve=CloudreveConfig.from_dict(cr_raw),
         )
+
+
+@dataclass
+class UpdateNotifyConfig:
+    enabled: bool = True
+    notify_whitelisted_groups: bool = True
+    notify_groups: list[str] = field(default_factory=list)
+    notify_users: list[str] = field(default_factory=list)
+    state_file: str = "data/last_notified_commit.json"
+    build_info_file: str = "build_info.json"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> UpdateNotifyConfig:
+        d = data or {}
+        return cls(
+            enabled=bool(d.get("enabled", True)),
+            notify_whitelisted_groups=bool(d.get("notify_whitelisted_groups", True)),
+            notify_groups=[str(x).strip() for x in (d.get("notify_groups") or []) if str(x).strip()],
+            notify_users=[str(x).strip() for x in (d.get("notify_users") or []) if str(x).strip()],
+            state_file=str(d.get("state_file", "data/last_notified_commit.json")),
+            build_info_file=str(d.get("build_info_file", "build_info.json")),
+        )
+
+
+@dataclass
+class BuildInfo:
+    sha: str = ""
+    message: str = ""
+    committed_at: str = ""
+
+    @property
+    def short_sha(self) -> str:
+        return self.sha[:7] if self.sha else "unknown"
+
+    @classmethod
+    def detect(cls, build_info_file: str | Path = "build_info.json") -> BuildInfo:
+        """優先從環境變數、Docker 構建注入的 build_info.json、或本地 git log 讀取最新 Commit 資訊。"""
+        sha = os.getenv("APP_COMMIT_SHA", "").strip()
+        msg = os.getenv("APP_COMMIT_MSG", "").strip()
+        committed_at = os.getenv("APP_COMMIT_TIME", "").strip()
+        if sha:
+            return cls(sha=sha, message=msg or "（無提交說明）", committed_at=committed_at)
+
+        p = Path(build_info_file)
+        if not p.is_file():
+            p = Path(__file__).resolve().parent / Path(build_info_file).name
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                sha = str(raw.get("sha", "")).strip()
+                msg = str(raw.get("message", "")).strip()
+                committed_at = str(raw.get("committed_at", "")).strip()
+                if sha:
+                    return cls(sha=sha, message=msg or "（無提交說明）", committed_at=committed_at)
+            except Exception:
+                LOG.warning("讀取構建版本文件失敗: %s", p)
+
+        try:
+            proc = subprocess.run(
+                ["git", "log", "-1", "--format=%H%n%cI%n%B"],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                lines = proc.stdout.splitlines()
+                sha = lines[0].strip() if len(lines) >= 1 else ""
+                committed_at = lines[1].strip() if len(lines) >= 2 else ""
+                msg = "\n".join(lines[2:]).strip() if len(lines) >= 3 else ""
+                if sha:
+                    return cls(sha=sha, message=msg or "（無提交說明）", committed_at=committed_at)
+        except Exception:
+            pass
+        return cls()
+
+
+class UpdateNotifier:
+    """檢測重啟後的版本 Commit 變更，並向白名單群組／指定對象推送一次更新提醒。"""
+
+    def __init__(self, config: UpdateNotifyConfig, client: "QQBotClient",
+                 whitelist: "WhitelistManager | None" = None,
+                 build_info: BuildInfo | None = None):
+        self.config = config
+        self.client = client
+        self.whitelist = whitelist
+        self.build_info = build_info or BuildInfo.detect(config.build_info_file)
+        self.state_path: Path | None = Path(config.state_file) if config.state_file else None
+        self._lock = threading.Lock()
+
+    def _read_last_sha(self) -> str:
+        if not self.state_path or not self.state_path.is_file():
+            return ""
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return str(raw.get("commit_sha", "")).strip()
+        except Exception:
+            return ""
+
+    def _save_last_sha(self, info: BuildInfo) -> None:
+        if not self.state_path:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "commit_sha": info.sha,
+                "short_sha": info.short_sha,
+                "message": info.message,
+                "committed_at": info.committed_at,
+                "notified_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.state_path)
+        except Exception:
+            LOG.exception("保存更新提醒狀態文件失敗: %s", self.state_path)
+
+    def format_version_text(self, is_startup_notice: bool = False) -> str:
+        info = self.build_info
+        if not info.sha:
+            return "ℹ️ 當前未檢測到 Git Commit 版本資訊。"
+        header = "🚀 機器人已更新並重啟完成！" if is_startup_notice else "📌 當前運行版本資訊"
+        ver_line = f"版本：{info.short_sha}" + (f"（{info.committed_at}）" if info.committed_at else "")
+        msg_text = info.message.strip()
+        if len(msg_text) > 500:
+            msg_text = msg_text[:497] + "..."
+        return f"{header}\n{ver_line}\n更新內容：\n{msg_text}"
+
+    def _collect_targets(self) -> tuple[list[str], list[str]]:
+        groups: list[str] = []
+        seen_g: set[str] = set()
+        for g in self.config.notify_groups:
+            key = g.strip().upper()
+            if key and key not in seen_g:
+                seen_g.add(key)
+                groups.append(g.strip())
+        if self.config.notify_whitelisted_groups and self.whitelist:
+            for g in sorted(self.whitelist.groups):
+                key = g.strip().upper()
+                if key and key not in seen_g:
+                    seen_g.add(key)
+                    groups.append(g)
+
+        users: list[str] = []
+        seen_u: set[str] = set()
+        for u in self.config.notify_users:
+            key = u.strip().upper()
+            if key and key not in seen_u:
+                seen_u.add(key)
+                users.append(u.strip())
+        return groups, users
+
+    def notify_if_updated(self, force: bool = False) -> tuple[bool, str]:
+        """若檢測到 Commit 變更（或 force=True），向目標群組／用戶主動推送一次更新提醒。"""
+        with self._lock:
+            if not self.config.enabled and not force:
+                return False, "更新提醒功能已關閉。"
+            info = self.build_info
+            if not info.sha:
+                LOG.info("未檢測到 Commit 版本資訊，跳過更新提醒。")
+                return False, "未檢測到當前版本 Commit 資訊。"
+
+            last_sha = self._read_last_sha()
+            if not force and last_sha == info.sha:
+                LOG.info("當前版本 (%s) 已發送過更新提醒，跳過重複推送。", info.short_sha)
+                return False, f"版本 {info.short_sha} 已推送過更新提醒。"
+
+            groups, users = self._collect_targets()
+            if not groups and not users:
+                LOG.info(
+                    "檢測到新版本 %s，但尚未配置更新提醒目標（白名單群組為空且未配置 update_notify.notify_groups）。",
+                    info.short_sha,
+                )
+                return False, "尚無可推送目標（請先在群內開啟白名單或在 config.json 配置 update_notify.notify_groups）。"
+
+            text = self.format_version_text(is_startup_notice=True)
+            ok_cnt = 0
+            fail_cnt = 0
+
+            for gid in groups:
+                try:
+                    self.client.reply_group(gid, text)
+                    ok_cnt += 1
+                    LOG.info("已向群 %s 發送更新提醒 (%s)", gid, info.short_sha)
+                except Exception as exc:
+                    fail_cnt += 1
+                    LOG.warning("向群 %s 發送更新提醒失敗: %s", gid, exc)
+
+            for uid in users:
+                try:
+                    self.client.reply_c2c(uid, text)
+                    ok_cnt += 1
+                    LOG.info("已向用戶 %s 發送更新提醒 (%s)", uid, info.short_sha)
+                except Exception as exc:
+                    fail_cnt += 1
+                    LOG.warning("向用戶 %s 發送更新提醒失敗: %s", uid, exc)
+
+            if ok_cnt > 0:
+                self._save_last_sha(info)
+                return True, f"✅ 已推送更新提醒（版本 {info.short_sha}）：成功 {ok_cnt} 個，失敗 {fail_cnt} 個。"
+            return False, f"⚠️ 更新提醒推送全部失敗（失敗 {fail_cnt} 個），請檢查機器人主動消息權限或白名單群狀態。"
 
 
 @dataclass
@@ -827,24 +1050,27 @@ class SearchSession:
     base_keyword: str = ""
     bangumi_id: int | None = None
     subgroup_id: int | None = None
+    base_label: str = ""
+    raw_torrents: list[Torrent] = field(default_factory=list)
 
 
 HELP_SEARCH_TEXT = (
     "🔍 【番劇搜索指令詳解】\n"
     "1. 關鍵字搜索（直接發番名或加「搜」）：\n"
     "   • @機器人 葬送的芙莉蓮\n"
-    "   • @機器人 搜 葬送的芙莉蓮 +1080 +简 -合集\n"
+    "   • @機器人 搜 葬送的芙莉蓮 +1080 -合集\n"
     "   （+詞 表示必須包含，-詞 表示排除）\n"
-    "2. 按集數精準搜索（自動優先顯示單集，其次合集）：\n"
-    "   • @機器人 葬送的芙莉蓮 第5集  或  @機器人 葬送的芙莉蓮 ep05\n"
-    "   • 搜索番劇後直接發送「@機器人 第5集」或「@機器人 ep5」快速篩選該集\n"
+    "2. 按集數與簡繁字幕篩選（單集優先、合集其次）：\n"
+    "   • @機器人 葬送的芙莉蓮 第5集 簡體  或  ep05 繁體\n"
+    "   • 搜索後直接發「簡體」「繁體」「chs」「cht」或「全部字幕」即時切換\n"
+    "   • 搜索後直接發「第5集」或「ep5」快速切換集數\n"
     "3. 翻頁瀏覽（結果緩存 30 分鐘）：\n"
     "   • @機器人 下一頁 / 上一頁 / p2\n"
     "4. 查看單條完整詳情與磁力：\n"
     "   • @機器人 #1  或  @機器人 磁力 1 2\n"
     "5. 按番劇 ID 與字幕組精準抓取：\n"
     "   • @機器人 字幕組 3821（列出字幕組 ID）\n"
-    "   • @機器人 番劇 3821 233 第5集 +1080"
+    "   • @機器人 番劇 3821 233 第5集 簡體 +1080"
 )
 
 HELP_DOWNLOAD_TEXT = (
@@ -882,12 +1108,14 @@ class AnimeBotHandler:
     def __init__(self, spider: MikanSpider, page_size: int = 5,
                  cloudreve: CloudreveClient | None = None,
                  whitelist: WhitelistManager | None = None,
-                 quota: TaskQuotaManager | None = None):
+                 quota: TaskQuotaManager | None = None,
+                 notifier: UpdateNotifier | None = None):
         self.spider = spider
         self.page_size = page_size
         self.cloudreve = cloudreve
         self.whitelist = whitelist
         self.quota = quota
+        self.notifier = notifier
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
@@ -936,6 +1164,20 @@ class AnimeBotHandler:
                     continue
             remaining.append(tok)
         return remaining, episode
+
+    @classmethod
+    def extract_subtitle_from_tokens(cls, tokens: list[str]) -> tuple[list[str], str | None]:
+        """從詞條列表中提取簡體／繁體字幕篩選標記（如 簡體、繁體、簡中、繁中、chs、cht）。"""
+        remaining: list[str] = []
+        sub: str | None = None
+        for tok in tokens:
+            if sub is None:
+                norm = normalize_subtitle(tok)
+                if norm is not None:
+                    sub = norm
+                    continue
+            remaining.append(tok)
+        return remaining, sub
 
     @staticmethod
     def split_filters(tokens: list[str]) -> tuple[list[str], list[str], list[str]]:
@@ -1436,11 +1678,11 @@ class AnimeBotHandler:
 
         sections.append(
             "\n🔍 番劇搜索\n"
-            "  • <番名> [第N集/epN] [+包含] [-排除]\n"
+            "  • <番名> [第N集/epN] [簡體/繁體] [+包含] [-排除]\n"
+            "  • 簡體 / 繁體 / 全部字幕 — 在當前結果中即時切換字幕語言\n"
             "  • 第N集 / epN — 在上次搜索的番劇中篩選指定集數\n"
-            "  • 下一頁 / 上一頁 / p2 — 翻頁瀏覽\n"
-            "  • #序號 — 查看詳情與磁力\n"
-            "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID] [第N集]"
+            "  • 下一頁 / 上一頁 / p2 — 翻頁瀏覽 ｜ #序號 — 查看詳情與磁力\n"
+            "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID] [第N集] [簡體/繁體]"
         )
 
         if self.cloudreve is not None or self.quota is not None:
@@ -1454,6 +1696,7 @@ class AnimeBotHandler:
         sections.append(
             "\n⚙️ 狀態與身份\n"
             "  • 限額 — 查看當前群任務並發上限與冷卻間隔\n"
+            "  • 版本 / 更新日誌 — 查看當前運行 Commit 版本與更新內容\n"
             "  • 我的ID — 查看自身 OpenID 與當前群 ID"
         )
 
@@ -1463,7 +1706,8 @@ class AnimeBotHandler:
                 "  • 開啟白名單 / 關閉白名單 / 白名單\n"
                 "  • 加白 <ID或@某人> / 刪白 <ID或@某人>\n"
                 "  • 設置並發 [全局] <數> ｜ 設置間隔 [全局] <秒>\n"
-                "  • 限額 [全局] <並發> <間隔> ｜ 限額 重置"
+                "  • 限額 [全局] <並發> <間隔> ｜ 限額 重置\n"
+                "  • 推送更新提醒 — 立即向白名單群推送本次版本更新說明"
             )
             sections.append("\n💡 發送「幫助 搜索」「幫助 下載」「幫助 管理」查看詳細示例。")
         else:
@@ -1512,7 +1756,21 @@ class AnimeBotHandler:
                 f"請將你的用戶 ID 發送給管理員加白：{context.user_id}"
             )
 
-        # 0) 任務並發與冷卻限額管理指令
+        # 0) 版本查詢與管理員手動推送更新提醒
+        if re.fullmatch(r"/?(?:版本|更新日誌|更新日志|version|changelog)", text, re.IGNORECASE):
+            if self.notifier:
+                return self.notifier.format_version_text(is_startup_notice=False)
+            return "ℹ️ 當前未啟用版本資訊模組。"
+
+        if re.fullmatch(r"/?(?:推送更新提醒|測試更新提醒|测试更新提醒|發送更新提醒|发送更新提醒)", text, re.IGNORECASE):
+            if self.whitelist and not self.whitelist.is_admin(context.user_id):
+                return "⛔ 僅管理員可手動推送更新提醒。"
+            if not self.notifier:
+                return "未啟用更新提醒模組。"
+            _, summary = self.notifier.notify_if_updated(force=True)
+            return summary
+
+        # 0.5) 任務並發與冷卻限額管理指令
         quota_reply = self._handle_quota_command(text, context)
         if quota_reply is not None:
             return quota_reply
@@ -1564,9 +1822,42 @@ class AnimeBotHandler:
                 return "請指定有效序號，例如：#1"
             return self.format_item_detail(sess, nums)
 
-        # 2.5) 單獨發送集數（如「第5集」「ep5」「e05」）：在當前用戶上次搜索的番劇中篩選指定集數
+        # 2.4) 單獨切換簡繁字幕（如「簡體」「繁體」「chs」「cht」「全部字幕」）：即時篩選上次搜索結果
+        if re.fullmatch(r"/?(?:全部字幕|不限字幕|重置字幕|all\s*sub)", text, re.IGNORECASE):
+            prev_sub: SearchSession | None = self.sessions.get(session_key)
+            if not prev_sub or not (prev_sub.raw_torrents or prev_sub.torrents):
+                return "暫無搜索記錄，請先搜索番劇。"
+            base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
+            base_lbl = prev_sub.base_label or prev_sub.label
+            sess = SearchSession(
+                label=base_lbl, bangumis=prev_sub.bangumis, torrents=base_items, page=1,
+                base_keyword=prev_sub.base_keyword, bangumi_id=prev_sub.bangumi_id,
+                subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
+            )
+            self.sessions.set(session_key, sess)
+            return self.format_page(sess, 1)
+
+        sub_only = normalize_subtitle(text.lstrip("/"))
+        if sub_only is not None:
+            prev_sub = self.sessions.get(session_key)
+            if not prev_sub or not (prev_sub.raw_torrents or prev_sub.torrents):
+                return f"暫無搜索記錄，請直接發送「番劇名 {SUBTITLE_LABELS[sub_only]}」進行搜索。"
+            base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
+            base_lbl = prev_sub.base_label or prev_sub.label
+            filtered = filter_by_subtitle(base_items, sub_only)
+            sess = SearchSession(
+                label=f"{base_lbl} [{SUBTITLE_LABELS[sub_only]}]",
+                bangumis=prev_sub.bangumis, torrents=filtered, page=1,
+                base_keyword=prev_sub.base_keyword, bangumi_id=prev_sub.bangumi_id,
+                subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
+            )
+            self.sessions.set(session_key, sess)
+            return self.format_page(sess, 1)
+
+        # 2.5) 單獨發送集數（如「第5集」「ep5」「第5集 簡體」）：在當前用戶上次搜索的番劇中篩選指定集數
         ep_only_tokens, ep_only_inc, ep_only_exc = self.split_filters(text.split())
         ep_rem, ep_only = self.extract_episode_from_tokens(ep_only_tokens)
+        ep_rem, ep_only_sub = self.extract_subtitle_from_tokens(ep_rem)
         if ep_only is not None and not ep_rem:
             prev: SearchSession | None = self.sessions.get(session_key)
             if not prev or (not prev.base_keyword and prev.bangumi_id is None):
@@ -1578,19 +1869,22 @@ class AnimeBotHandler:
                         ep_only,
                     )
                     bangumis = prev.bangumis
-                    label = f"番劇#{prev.bangumi_id}" + (f" 字幕組#{prev.subgroup_id}" if prev.subgroup_id else "") + f" 第{ep_only}集"
+                    base_label = f"番劇#{prev.bangumi_id}" + (f" 字幕組#{prev.subgroup_id}" if prev.subgroup_id else "") + f" 第{ep_only}集"
                 else:
                     res = self.spider.search_episode(prev.base_keyword, ep_only)
                     bangumis, torrents = res.bangumis, res.torrents
-                    label = f"{prev.base_keyword} 第{ep_only}集"
+                    base_label = f"{prev.base_keyword} 第{ep_only}集"
             except Exception as err:
                 return f"搜索第 {ep_only} 集失敗：{err}"
-            torrents = filter_torrents(torrents, ep_only_inc, ep_only_exc)
+            raw_torrents = filter_torrents(torrents, ep_only_inc, ep_only_exc)
             if ep_only_inc or ep_only_exc:
-                label += f" ({' '.join(['+' + x for x in ep_only_inc] + ['-' + x for x in ep_only_exc])})"
+                base_label += f" ({' '.join(['+' + x for x in ep_only_inc] + ['-' + x for x in ep_only_exc])})"
+            final_torrents = filter_by_subtitle(raw_torrents, ep_only_sub) if ep_only_sub else raw_torrents
+            label = base_label + (f" [{SUBTITLE_LABELS[ep_only_sub]}]" if ep_only_sub else "")
             sess = SearchSession(
-                label=label, bangumis=bangumis, torrents=torrents, page=1,
+                label=label, bangumis=bangumis, torrents=final_torrents, page=1,
                 base_keyword=prev.base_keyword, bangumi_id=prev.bangumi_id, subgroup_id=prev.subgroup_id,
+                base_label=base_label, raw_torrents=raw_torrents,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
@@ -1611,7 +1905,7 @@ class AnimeBotHandler:
             lines.append(f"\n💡 發送「番劇 {bgm_id} <字幕組ID>」即可獲取該字幕組資源。")
             return "\n".join(lines)
 
-        # 4) 按番劇 ID (+可選字幕組 ID +可選集數 +可選過濾詞) 抓取：番劇 3821 [233] [第5集] [+1080]
+        # 4) 按番劇 ID (+可選字幕組 ID +可選集數 +可選簡繁 +可選過濾詞) 抓取
         m_bgm = re.match(r"^/?(?:番劇|番剧|bangumi|bgm)\s+(\d+)(?:\s+(.*))?$", text, re.IGNORECASE)
         if m_bgm:
             bgm_id = int(m_bgm.group(1))
@@ -1621,34 +1915,39 @@ class AnimeBotHandler:
             if rest_tokens and rest_tokens[0].isdigit():
                 subgroup_id = int(rest_tokens.pop(0))
             other_tokens, inc, exc = self.split_filters(rest_tokens)
-            _, ep_num = self.extract_episode_from_tokens(other_tokens)
+            other_tokens, ep_num = self.extract_episode_from_tokens(other_tokens)
+            _, sub_lang = self.extract_subtitle_from_tokens(other_tokens)
             try:
                 torrents = self.spider.bangumi_torrents(bgm_id, subgroup_id)
             except Exception as err:
                 return f"獲取番劇 [{bgm_id}] 資源失敗：{err}"
             if ep_num is not None:
                 torrents = filter_by_episode(torrents, ep_num)
-            torrents = filter_torrents(torrents, inc, exc)
-            label = f"番劇#{bgm_id}" + (f" 字幕組#{subgroup_id}" if subgroup_id else "")
+            raw_torrents = filter_torrents(torrents, inc, exc)
+            base_label = f"番劇#{bgm_id}" + (f" 字幕組#{subgroup_id}" if subgroup_id else "")
             if ep_num is not None:
-                label += f" 第{ep_num}集"
+                base_label += f" 第{ep_num}集"
             if inc or exc:
-                label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
+                base_label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
+            final_torrents = filter_by_subtitle(raw_torrents, sub_lang) if sub_lang else raw_torrents
+            label = base_label + (f" [{SUBTITLE_LABELS[sub_lang]}]" if sub_lang else "")
             sess = SearchSession(
-                label=label, torrents=torrents, page=1,
+                label=label, torrents=final_torrents, page=1,
                 bangumi_id=bgm_id, subgroup_id=subgroup_id,
+                base_label=base_label, raw_torrents=raw_torrents,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
 
-        # 5) 關鍵字搜索：支持「搜 xxx [第5集/ep5]」或直接發送「番劇名 [第5集/ep5]」
+        # 5) 關鍵字搜索：支持「搜 xxx [第5集/ep5] [簡體/繁體]」或直接發送「番劇名 [第5集] [簡體/繁體]」
         m_search = re.match(r"^/?(?:搜索?|search|s|find|番)\s+(.+)$", text, re.IGNORECASE)
         query_raw = m_search.group(1).strip() if m_search else text
         kw_tokens, inc, exc = self.split_filters(query_raw.split())
         kw_tokens, ep_num = self.extract_episode_from_tokens(kw_tokens)
+        kw_tokens, sub_lang = self.extract_subtitle_from_tokens(kw_tokens)
         keyword = " ".join(kw_tokens).strip()
         if not keyword:
-            return "請輸入要搜索的番劇關鍵字，例如：葬送的芙莉蓮 第5集"
+            return "請輸入要搜索的番劇關鍵字，例如：葬送的芙莉蓮 第5集 簡體"
 
         try:
             if ep_num is not None:
@@ -1659,13 +1958,15 @@ class AnimeBotHandler:
             LOG.exception("爬取 mikanani 失敗: keyword=%s ep=%s", keyword, ep_num)
             return f"搜索「{keyword}」時訪問蜜柑計劃失敗：{err}"
 
-        torrents = filter_torrents(res.torrents, inc, exc)
-        label = keyword + (f" 第{ep_num}集" if ep_num is not None else "")
+        raw_torrents = filter_torrents(res.torrents, inc, exc)
+        base_label = keyword + (f" 第{ep_num}集" if ep_num is not None else "")
         if inc or exc:
-            label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
+            base_label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
+        final_torrents = filter_by_subtitle(raw_torrents, sub_lang) if sub_lang else raw_torrents
+        label = base_label + (f" [{SUBTITLE_LABELS[sub_lang]}]" if sub_lang else "")
         sess = SearchSession(
-            label=label, bangumis=res.bangumis, torrents=torrents, page=1,
-            base_keyword=keyword,
+            label=label, bangumis=res.bangumis, torrents=final_torrents, page=1,
+            base_keyword=keyword, base_label=base_label, raw_torrents=raw_torrents,
         )
         self.sessions.set(session_key, sess)
         return self.format_page(sess, 1)
@@ -1680,7 +1981,8 @@ class QQBotWebhookApp:
                  spider: MikanSpider | None = None,
                  cloudreve: CloudreveClient | None = None,
                  whitelist: WhitelistManager | None = None,
-                 quota: TaskQuotaManager | None = None):
+                 quota: TaskQuotaManager | None = None,
+                 notifier: UpdateNotifier | None = None):
         if not config.app_id or not config.app_secret:
             raise ValueError("必須配置 app_id 與 app_secret（可通過環境變數 QQ_BOT_APP_ID / QQ_BOT_SECRET 或 config.json 設置）")
         self.config = config
@@ -1715,12 +2017,24 @@ class QQBotWebhookApp:
             "任務限額配置: default_max_concurrent=%d default_interval=%ds admin_bypass=%s",
             self.quota.default_max_concurrent, self.quota.default_interval, self.quota.admin_bypass,
         )
+        self.notifier = notifier if notifier is not None else UpdateNotifier(
+            config.update_notify, self.client, whitelist=self.whitelist,
+        )
         self.handler = AnimeBotHandler(
             self.spider, page_size=config.page_size,
-            cloudreve=self.cloudreve, whitelist=self.whitelist, quota=self.quota,
+            cloudreve=self.cloudreve, whitelist=self.whitelist,
+            quota=self.quota, notifier=self.notifier,
         )
         self.dedup = TTLCache(maxsize=4096, ttl=3600.0)
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="qqbot-worker")
+
+    def notify_update_if_needed(self) -> None:
+        if not self.notifier:
+            return
+        try:
+            self.notifier.notify_if_updated(force=False)
+        except Exception:
+            LOG.exception("發送啟動更新提醒異常")
 
     def shutdown(self) -> None:
         self.handler.shutdown()
@@ -1992,6 +2306,7 @@ class QQBotWebSocketRunner:
                                 "WebSocket 鑑權成功，機器人已上線！名稱=%s id=%s session_id=%s intents=%d",
                                 user.get("username", ""), user.get("id", ""), self.session_id, self.intents,
                             )
+                            self.app.executor.submit(self.app.notify_update_if_needed)
                         elif t == "RESUMED":
                             LOG.info("WebSocket 會話恢復成功 (RESUMED)")
                         else:
@@ -2128,6 +2443,7 @@ def main() -> None:
             "QQ 番劇機器人以 Webhook 模式啟動：%s://%s:%d%s (AppID=%s)",
             scheme, cfg.host, cfg.port, cfg.webhook_path, cfg.app_id,
         )
+        app.executor.submit(app.notify_update_if_needed)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
