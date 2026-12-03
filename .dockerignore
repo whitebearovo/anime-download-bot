@@ -1,0 +1,16 @@
+.git/
+.github/
+__pycache__/
+*.py[cod]
+config.json
+.env
+*.pem
+*.key
+*.log
+.venv/
+venv/
+.vscode/
+.idea/
+test_*.py
+README.md
+docker-compose.yml

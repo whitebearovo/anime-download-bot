@@ -64,6 +64,22 @@ python qq_bot.py
 
 ---
 
+## Docker 部署（GitHub Actions 自動構建）
+
+推送代碼至 `main` 分支或發布 `v*` 標籤時，[`.github/workflows/docker.yml`](.github/workflows/docker.yml) 會自動執行單元測試並構建多架構（`linux/amd64`、`linux/arm64`）鏡像推送至 GitHub Container Registry（無需額外配置 Secret）：
+
+```bash
+# 方式 1：使用 docker-compose（先準備好同目錄下的 config.json）
+docker compose up -d
+
+# 方式 2：直接拉取運行
+docker run -d --name anime-download-bot --restart unless-stopped \
+  -v $(pwd)/config.json:/app/config.json:ro \
+  ghcr.io/whitebearovo/anime-download-bot:latest
+```
+
+---
+
 ## 群聊使用指令示例
 
 在群內 `@機器人` 即可觸發（私聊機器人時無需 `@`）：

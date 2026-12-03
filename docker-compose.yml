@@ -1,0 +1,22 @@
+services:
+  anime-download-bot:
+    image: ghcr.io/whitebearovo/anime-download-bot:latest
+    # 如需本地直接构建，取消下一行注释：
+    # build: .
+    container_name: anime-download-bot
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      # 如不使用 config.json，也可直接通过环境变量配置：
+      # - QQ_BOT_APP_ID=你的AppID
+      # - QQ_BOT_SECRET=你的AppSecret
+      # - QQ_BOT_MODE=websocket
+      # - CLOUDREVE_URL=https://your-cloudreve-domain.com
+      # - CLOUDREVE_EMAIL=your-email@example.com
+      # - CLOUDREVE_PASSWORD=your-password
+      # - CLOUDREVE_DST=cloudreve://my/anime
+    volumes:
+      - ./config.json:/app/config.json:ro
+    # 仅在切换为 Webhook 模式（--mode webhook）时需要映射端口：
+    # ports:
+    #   - "8080:8080"
