@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -17,7 +19,18 @@ import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, normalize_cloudreve_uri
 from mikan_spider import Bangumi, SearchResult, Torrent
-from qq_bot import BotConfig, QQBotClient, QQBotSigner, QQBotWebhookApp, create_server
+from qq_bot import (
+    AnimeBotHandler,
+    BotConfig,
+    CommandContext,
+    QQBotClient,
+    QQBotSigner,
+    QQBotWebhookApp,
+    TaskLimitsConfig,
+    TaskQuotaManager,
+    WhitelistManager,
+    create_server,
+)
 
 
 class FakeSpider:
@@ -132,6 +145,7 @@ class QQBotWebhookTest(unittest.TestCase):
             webhook_path="/webhook",
             page_size=3,
             workers=2,
+            whitelist_enabled=False,
         )
         base = f"http://127.0.0.1:{self.mock_qq.port}"
         client = QQBotClient(
@@ -474,6 +488,8 @@ class CloudreveIntegrationTest(unittest.TestCase):
             webhook_path="/webhook",
             page_size=3,
             workers=2,
+            whitelist_enabled=False,
+            task_limits=TaskLimitsConfig(max_concurrent_per_group=0, submit_interval_seconds=0, limits_file=""),
             cloudreve=cr_cfg,
         )
         qq_base = f"http://127.0.0.1:{self.mock_qq.port}"
@@ -571,6 +587,161 @@ class CloudreveIntegrationTest(unittest.TestCase):
         })
         self.assertTrue(self.mock_qq.event.wait(timeout=5))
         self.assertEqual(self.mock_cr.canceled, ["agr0hj"])
+
+
+class WhitelistTest(unittest.TestCase):
+    def test_05_whitelist_admin_group_user_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_path = Path(tmpdir) / "whitelist.json"
+            admin_id = "ADMIN_OPENID_TEST_001"
+            user_id = "USER_OPENID_TEST_002"
+            group_id = "GROUP_OPENID_TEST_999"
+
+            wl = WhitelistManager(enabled=True, admin_ids=[admin_id], storage_path=wl_path)
+            handler = AnimeBotHandler(FakeSpider(), page_size=3, whitelist=wl)
+
+            user_ctx = CommandContext(user_id=user_id, group_id=group_id)
+            admin_ctx = CommandContext(user_id=admin_id, group_id=group_id)
+
+            # 1. 未开启白名单前，普通成员被拦截，但可查询「我的ID」
+            r_blocked = handler.handle_command("s1", "葬送的芙莉莲", ctx=user_ctx)
+            self.assertIn("尚未開啟白名單權限", r_blocked)
+
+            r_id = handler.handle_command("s1", "我的ID", ctx=user_ctx)
+            self.assertIn(user_id, r_id)
+            self.assertIn(group_id, r_id)
+
+            # 2. 非管理员尝试开启白名单应被拒绝
+            r_denied = handler.handle_command("s1", "开启白名单", ctx=user_ctx)
+            self.assertIn("僅管理員", r_denied)
+
+            # 3. 管理员开启本群白名单（不区分大小写）
+            r_on = handler.handle_command(
+                "s_adm", "开启白名单",
+                ctx=CommandContext(user_id=admin_id.lower(), group_id=group_id),
+            )
+            self.assertIn("已開啟本群白名單", r_on)
+            self.assertTrue(wl_path.is_file())
+
+            # 4. 开启后普通成员可正常搜索
+            r_ok = handler.handle_command("s1", "葬送的芙莉莲", ctx=user_ctx)
+            self.assertIn("共 8 條", r_ok)
+
+            # 5. 重载持久化文件后白名单依然生效
+            wl_reloaded = WhitelistManager(enabled=True, admin_ids=[admin_id], storage_path=wl_path)
+            self.assertTrue(wl_reloaded.is_allowed(user_id, group_id=group_id))
+
+            # 6. 管理员关闭本群白名单后，普通成员再次被拦截
+            r_off = handler.handle_command("s_adm", "关闭白名单", ctx=admin_ctx)
+            self.assertIn("已關閉本群白名單", r_off)
+            self.assertIn("尚未開啟白名單權限", handler.handle_command("s1", "葬送的芙莉莲", ctx=user_ctx))
+
+            # 7. 管理员通过 @某人 或 ID 单独加白用户，再删白
+            r_add = handler.handle_command(
+                "s_adm", "加白",
+                ctx=CommandContext(user_id=admin_id, group_id=group_id, mentioned_ids=[user_id]),
+            )
+            self.assertIn(user_id, r_add)
+            self.assertIn("共 8 條", handler.handle_command("s1", "葬送的芙莉莲", ctx=user_ctx))
+
+            r_list = handler.handle_command("s_adm", "白名单", ctx=admin_ctx)
+            self.assertIn(user_id, r_list)
+
+            r_del = handler.handle_command("s_adm", f"删白 {user_id}", ctx=admin_ctx)
+            self.assertIn("已從白名單移除用戶", r_del)
+            self.assertIn("尚未開啟白名單權限", handler.handle_command("s1", "葬送的芙莉莲", ctx=user_ctx))
+
+
+class _StubCloudreve:
+    def __init__(self) -> None:
+        self.config = CloudreveConfig(enabled=True, base_url="https://pan.example.com", dst_uri="cloudreve://my/anime")
+        self.running: list[dict] = []
+        self.fail_next = False
+        self._n = 0
+
+    def list_tasks(self, category: str = "downloading", page_size: int = 20) -> list[dict]:
+        return list(self.running) if category == "downloading" else []
+
+    def create_remote_download(self, magnet_or_url: str, dst_uri: str | None = None) -> dict:
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("mock submit failure")
+        self._n += 1
+        t = {"id": f"T{self._n}", "status": "queued"}
+        self.running.append(t)
+        return t
+
+    def cancel_download(self, task_id: str) -> None:
+        self.running = [t for t in self.running if t["id"] != task_id]
+
+
+class TaskQuotaTest(unittest.TestCase):
+    def test_06_group_concurrency_interval_admin_commands_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lim_path = Path(tmpdir) / "task_limits.json"
+            admin_id = "ADMIN_QUOTA_01"
+            user_id = "USER_QUOTA_02"
+            group_a = "GROUP_A"
+            group_b = "GROUP_B"
+
+            wl = WhitelistManager(enabled=True, admin_ids=[admin_id], storage_path=None, initial_groups=[group_a, group_b])
+            quota = TaskQuotaManager(
+                TaskLimitsConfig(max_concurrent_per_group=1, submit_interval_seconds=60, admin_bypass=True, limits_file=str(lim_path))
+            )
+            stub_cr = _StubCloudreve()
+            handler = AnimeBotHandler(FakeSpider(), page_size=3, cloudreve=stub_cr, whitelist=wl, quota=quota)  # type: ignore[arg-type]
+
+            u_a = CommandContext(user_id=user_id, group_id=group_a)
+            u_b = CommandContext(user_id=user_id, group_id=group_b)
+            adm_a = CommandContext(user_id=admin_id, group_id=group_a)
+
+            # 1. 非管理员无法修改限额，但可查看当前限额
+            self.assertIn("僅管理員", handler.handle_command("s", "设置并发 5", ctx=u_a))
+            self.assertIn("同時最多 1 個", handler.handle_command("s", "限额", ctx=u_a))
+
+            # 2. 提交失败时应回滚槽位与冷却时间，不影响下次正常提交
+            stub_cr.fail_next = True
+            self.assertIn("失敗", handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "1" * 40, ctx=u_a))
+
+            # 3. 首次提交成功（占用 group_a 的 1/1 并发与 60s 冷却）
+            r1 = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "1" * 40, ctx=u_a)
+            self.assertIn("任務 ID：T1", r1)
+
+            # 4. 立刻再提交被提交冷却拦截
+            r_cd = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "2" * 40, ctx=u_a)
+            self.assertIn("提交過於頻繁", r_cd)
+
+            # 5. group_b 互不影响，可正常提交
+            r_b = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "3" * 40, ctx=u_b)
+            self.assertIn("任務 ID：T2", r_b)
+
+            # 6. 管理员将 group_a 冷却改为 0 秒、并发保持 1，测试并发上限拦截与取消后释放
+            self.assertIn("無間隔", handler.handle_command("s", "设置间隔 0", ctx=adm_a))
+            r_conc = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "4" * 40, ctx=u_a)
+            self.assertIn("已達同時任務上限", r_conc)
+
+            # 管理员受 admin_bypass=True 保护，可直接提交
+            r_adm = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "5" * 40, ctx=adm_a)
+            self.assertIn("任務 ID：T3", r_adm)
+
+            # 取消 T1 与 T3 后，group_a 恢复空槽位，普通成员可再次提交
+            handler.handle_command("s", "取消 T1", ctx=u_a)
+            handler.handle_command("s", "取消 T3", ctx=adm_a)
+            r_after = handler.handle_command("s", "下载 magnet:?xt=urn:btih:" + "6" * 40, ctx=u_a)
+            self.assertIn("任務 ID：T4", r_after)
+
+            # 7. 管理员调整全局与本群限额并验证重启持久化
+            self.assertIn("已更新全局默認限額", handler.handle_command("s", "限额 全局 4 15", ctx=adm_a))
+            self.assertIn("已更新本群限額", handler.handle_command("s", "限额 2 45", ctx=adm_a))
+
+            reloaded = TaskQuotaManager(TaskLimitsConfig(limits_file=str(lim_path)))
+            self.assertEqual(reloaded.get_limits(group_b)[:2], (4, 15))
+            self.assertEqual(reloaded.get_limits(group_a), (2, 45, True))
+
+            # 重置本群覆盖后恢复全局默认 (4, 15)
+            self.assertIn("已重置本群自定義限額", handler.handle_command("s", "限额 重置", ctx=adm_a))
+            reloaded2 = TaskQuotaManager(TaskLimitsConfig(limits_file=str(lim_path)))
+            self.assertEqual(reloaded2.get_limits(group_a), (4, 15, False))
 
 
 if __name__ == "__main__":

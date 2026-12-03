@@ -3,6 +3,8 @@
 __pycache__/
 *.py[cod]
 config.json
+whitelist.json
+data/
 .env
 *.pem
 *.key

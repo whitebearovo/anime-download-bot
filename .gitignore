@@ -1,4 +1,6 @@
 config.json
+whitelist.json
+data/
 __pycache__/
 *.py[cod]
 .env

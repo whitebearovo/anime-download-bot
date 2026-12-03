@@ -73,6 +73,12 @@ class BotConfig:
     ssl_cert: str | None = None
     ssl_key: str | None = None
     skip_verify: bool = False  # 僅供本地調試使用
+    whitelist_enabled: bool = True
+    admin_ids: list[str] = field(default_factory=list)
+    whitelist_file: str = "whitelist.json"
+    allowed_groups: list[str] = field(default_factory=list)
+    allowed_users: list[str] = field(default_factory=list)
+    task_limits: "TaskLimitsConfig" = field(default_factory=lambda: TaskLimitsConfig())
     cloudreve: CloudreveConfig = field(default_factory=CloudreveConfig)
 
     @classmethod
@@ -95,6 +101,28 @@ class BotConfig:
         if os.getenv("CLOUDREVE_DST"):
             cr_raw["dst_uri"] = os.getenv("CLOUDREVE_DST")
 
+        env_wl = os.getenv("QQ_BOT_WHITELIST_ENABLED")
+        if env_wl is not None:
+            wl_enabled = env_wl.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            wl_enabled = bool(data.get("whitelist_enabled", True))
+
+        env_admins = os.getenv("QQ_BOT_ADMIN_IDS")
+        if env_admins is not None:
+            admin_ids = [x.strip() for x in env_admins.split(",") if x.strip()]
+        else:
+            admin_ids = [str(x).strip() for x in (data.get("admin_ids") or []) if str(x).strip()]
+
+        tl_raw = dict(data.get("task_limits") or {})
+        if os.getenv("QQ_BOT_MAX_CONCURRENT_TASKS") is not None:
+            tl_raw["max_concurrent_per_group"] = int(os.getenv("QQ_BOT_MAX_CONCURRENT_TASKS", "3"))
+        if os.getenv("QQ_BOT_TASK_INTERVAL") is not None:
+            tl_raw["submit_interval_seconds"] = int(os.getenv("QQ_BOT_TASK_INTERVAL", "30"))
+        if os.getenv("QQ_BOT_TASK_LIMITS_FILE"):
+            tl_raw["limits_file"] = os.getenv("QQ_BOT_TASK_LIMITS_FILE")
+        if os.getenv("QQ_BOT_ADMIN_BYPASS_LIMIT") is not None:
+            tl_raw["admin_bypass"] = os.getenv("QQ_BOT_ADMIN_BYPASS_LIMIT", "true").strip().lower() in ("1", "true", "yes", "on")
+
         return cls(
             app_id=str(os.getenv("QQ_BOT_APP_ID", data.get("app_id", ""))).strip(),
             app_secret=str(os.getenv("QQ_BOT_SECRET", data.get("app_secret", ""))).strip(),
@@ -110,8 +138,408 @@ class BotConfig:
             workers=max(2, int(os.getenv("QQ_BOT_WORKERS", data.get("workers", 8)))),
             ssl_cert=os.getenv("SSL_CERT", data.get("ssl_cert")) or None,
             ssl_key=os.getenv("SSL_KEY", data.get("ssl_key")) or None,
+            whitelist_enabled=wl_enabled,
+            admin_ids=admin_ids,
+            whitelist_file=str(os.getenv("QQ_BOT_WHITELIST_FILE", data.get("whitelist_file", "whitelist.json"))),
+            allowed_groups=[str(x).strip() for x in (data.get("allowed_groups") or []) if str(x).strip()],
+            allowed_users=[str(x).strip() for x in (data.get("allowed_users") or []) if str(x).strip()],
+            task_limits=TaskLimitsConfig.from_dict(tl_raw),
             cloudreve=CloudreveConfig.from_dict(cr_raw),
         )
+
+
+@dataclass
+class TaskLimitsConfig:
+    max_concurrent_per_group: int = 3   # 每個群同時允許進行中的最大任務數，0 表示不限
+    submit_interval_seconds: int = 30   # 同一群兩次提交任務之間的最小間隔（秒），0 表示不限
+    admin_bypass: bool = True           # 管理員是否免受並發上限與冷卻間隔限制
+    limits_file: str = "data/task_limits.json"
+    group_overrides: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TaskLimitsConfig:
+        d = data or {}
+        overrides: dict[str, dict[str, int]] = {}
+        for k, v in (d.get("group_overrides") or {}).items():
+            if isinstance(v, dict):
+                entry: dict[str, int] = {}
+                if v.get("max_concurrent") is not None:
+                    entry["max_concurrent"] = max(0, int(v["max_concurrent"]))
+                if v.get("interval_seconds") is not None:
+                    entry["interval_seconds"] = max(0, int(v["interval_seconds"]))
+                if entry:
+                    overrides[str(k).strip().upper()] = entry
+        return cls(
+            max_concurrent_per_group=max(0, int(d.get("max_concurrent_per_group", 3) or 0)),
+            submit_interval_seconds=max(0, int(d.get("submit_interval_seconds", 30) or 0)),
+            admin_bypass=bool(d.get("admin_bypass", True)),
+            limits_file=str(d.get("limits_file", "data/task_limits.json")),
+            group_overrides=overrides,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 持久化白名單權限管理
+# ---------------------------------------------------------------------------
+@dataclass
+class CommandContext:
+    user_id: str = ""
+    group_id: str = ""
+    channel_id: str = ""
+    mentioned_ids: list[str] = field(default_factory=list)
+
+
+class WhitelistManager:
+    """線程安全的白名單管理器（支持群白名單、用戶白名單、頻道白名單及 JSON 持久化）。"""
+
+    def __init__(self, enabled: bool = True, admin_ids: list[str] | None = None,
+                 storage_path: str | Path | None = "whitelist.json",
+                 initial_groups: list[str] | None = None,
+                 initial_users: list[str] | None = None):
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self.admins: set[str] = {self._norm(x) for x in (admin_ids or []) if self._norm(x)}
+        self.groups: set[str] = {self._norm(x) for x in (initial_groups or []) if self._norm(x)}
+        self.users: set[str] = {self._norm(x) for x in (initial_users or []) if self._norm(x)}
+        self.channels: set[str] = set()
+        self.storage_path: Path | None = Path(storage_path) if storage_path else None
+        self._load()
+
+    @staticmethod
+    def _norm(val: str) -> str:
+        return (val or "").strip().upper()
+
+    def _load(self) -> None:
+        if not self.storage_path or not self.storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            self.groups.update(self._norm(x) for x in (raw.get("groups") or []) if self._norm(x))
+            self.users.update(self._norm(x) for x in (raw.get("users") or []) if self._norm(x))
+            self.channels.update(self._norm(x) for x in (raw.get("channels") or []) if self._norm(x))
+        except Exception:
+            LOG.exception("讀取白名單文件失敗: %s", self.storage_path)
+
+    def _save_unlocked(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "groups": sorted(self.groups),
+                "users": sorted(self.users),
+                "channels": sorted(self.channels),
+            }
+            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.storage_path)
+        except Exception:
+            LOG.exception("保存白名單文件失敗: %s", self.storage_path)
+
+    def is_admin(self, user_id: str) -> bool:
+        uid = self._norm(user_id)
+        return bool(uid and uid in self.admins)
+
+    def is_allowed(self, user_id: str, group_id: str = "", channel_id: str = "") -> bool:
+        if not self.enabled:
+            return True
+        uid = self._norm(user_id)
+        gid = self._norm(group_id)
+        cid = self._norm(channel_id)
+        with self._lock:
+            if uid and (uid in self.admins or uid in self.users):
+                return True
+            if gid and gid in self.groups:
+                return True
+            if cid and cid in self.channels:
+                return True
+            return False
+
+    def add_group(self, group_id: str) -> bool:
+        gid = self._norm(group_id)
+        if not gid:
+            return False
+        with self._lock:
+            added = gid not in self.groups
+            self.groups.add(gid)
+            self._save_unlocked()
+            return added
+
+    def remove_group(self, group_id: str) -> bool:
+        gid = self._norm(group_id)
+        with self._lock:
+            existed = gid in self.groups
+            self.groups.discard(gid)
+            if existed:
+                self._save_unlocked()
+            return existed
+
+    def add_user(self, user_id: str) -> bool:
+        uid = self._norm(user_id)
+        if not uid:
+            return False
+        with self._lock:
+            added = uid not in self.users
+            self.users.add(uid)
+            self._save_unlocked()
+            return added
+
+    def remove_user(self, user_id: str) -> bool:
+        uid = self._norm(user_id)
+        with self._lock:
+            existed = uid in self.users
+            self.users.discard(uid)
+            if existed:
+                self._save_unlocked()
+            return existed
+
+    def add_channel(self, channel_id: str) -> bool:
+        cid = self._norm(channel_id)
+        if not cid:
+            return False
+        with self._lock:
+            added = cid not in self.channels
+            self.channels.add(cid)
+            self._save_unlocked()
+            return added
+
+    def remove_channel(self, channel_id: str) -> bool:
+        cid = self._norm(channel_id)
+        with self._lock:
+            existed = cid in self.channels
+            self.channels.discard(cid)
+            if existed:
+                self._save_unlocked()
+            return existed
+
+    def summary(self, current_group: str = "", current_channel: str = "") -> str:
+        with self._lock:
+            cg = self._norm(current_group)
+            cc = self._norm(current_channel)
+            lines = [f"🛡️ 白名單制度：{'已開啟' if self.enabled else '已關閉'}"]
+            if cg:
+                lines.append(f"當前群組：{cg}（{'✅ 已在白名單' if cg in self.groups else '🔒 未開啟'}）")
+            if cc:
+                lines.append(f"當前子頻道：{cc}（{'✅ 已在白名單' if cc in self.channels else '🔒 未開啟'}）")
+            lines.append(f"管理員 ({len(self.admins)})：{', '.join(sorted(self.admins)) or '（無）'}")
+            lines.append(f"白名單群組 ({len(self.groups)})：{', '.join(sorted(self.groups)) or '（無）'}")
+            lines.append(f"白名單用戶 ({len(self.users)})：{', '.join(sorted(self.users)) or '（無）'}")
+            if self.channels:
+                lines.append(f"白名單子頻道 ({len(self.channels)})：{', '.join(sorted(self.channels))}")
+            return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 群離線任務並發上限與提交冷卻管理
+# ---------------------------------------------------------------------------
+class TaskQuotaManager:
+    """線程安全的群任務並發與提交間隔控制器，支持全局默認與按群覆蓋持久化。"""
+
+    def __init__(self, config: TaskLimitsConfig, storage_path: str | Path | None = None):
+        self._lock = threading.Lock()
+        self.default_max_concurrent: int = max(0, config.max_concurrent_per_group)
+        self.default_interval: int = max(0, config.submit_interval_seconds)
+        self.admin_bypass: bool = config.admin_bypass
+        self.overrides: dict[str, dict[str, int]] = {
+            self._norm(k): dict(v) for k, v in config.group_overrides.items()
+        }
+        path_val = config.limits_file if storage_path is None else storage_path
+        self.storage_path: Path | None = Path(path_val) if path_val else None
+
+        self._active: dict[str, set[str]] = {}
+        self._last_submit: dict[str, float] = {}
+        self._seq = 0
+        self._load()
+
+    @staticmethod
+    def _norm(val: str) -> str:
+        return (val or "").strip().upper()
+
+    def _load(self) -> None:
+        if not self.storage_path or not self.storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            if raw.get("default_max_concurrent") is not None:
+                self.default_max_concurrent = max(0, int(raw["default_max_concurrent"]))
+            if raw.get("default_interval") is not None:
+                self.default_interval = max(0, int(raw["default_interval"]))
+            for k, v in (raw.get("overrides") or {}).items():
+                if isinstance(v, dict):
+                    entry: dict[str, int] = {}
+                    if v.get("max_concurrent") is not None:
+                        entry["max_concurrent"] = max(0, int(v["max_concurrent"]))
+                    if v.get("interval_seconds") is not None:
+                        entry["interval_seconds"] = max(0, int(v["interval_seconds"]))
+                    if entry:
+                        self.overrides[self._norm(k)] = entry
+        except Exception:
+            LOG.exception("讀取任務限額配置文件失敗: %s", self.storage_path)
+
+    def _save_unlocked(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "default_max_concurrent": self.default_max_concurrent,
+                "default_interval": self.default_interval,
+                "overrides": self.overrides,
+            }
+            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.storage_path)
+        except Exception:
+            LOG.exception("保存任務限額配置文件失敗: %s", self.storage_path)
+
+    def get_limits(self, scope_id: str) -> tuple[int, int, bool]:
+        key = self._norm(scope_id)
+        with self._lock:
+            ov = self.overrides.get(key)
+            if ov:
+                mc = ov.get("max_concurrent", self.default_max_concurrent)
+                iv = ov.get("interval_seconds", self.default_interval)
+                return mc, iv, True
+            return self.default_max_concurrent, self.default_interval, False
+
+    def set_global_limits(self, max_concurrent: int | None = None,
+                          interval_seconds: int | None = None) -> tuple[int, int]:
+        with self._lock:
+            if max_concurrent is not None:
+                self.default_max_concurrent = max(0, max_concurrent)
+            if interval_seconds is not None:
+                self.default_interval = max(0, interval_seconds)
+            self._save_unlocked()
+            return self.default_max_concurrent, self.default_interval
+
+    def set_scope_limits(self, scope_id: str, max_concurrent: int | None = None,
+                         interval_seconds: int | None = None) -> tuple[int, int]:
+        key = self._norm(scope_id)
+        with self._lock:
+            ov = dict(self.overrides.get(key) or {})
+            if max_concurrent is not None:
+                ov["max_concurrent"] = max(0, max_concurrent)
+            if interval_seconds is not None:
+                ov["interval_seconds"] = max(0, interval_seconds)
+            self.overrides[key] = ov
+            self._save_unlocked()
+            return (
+                ov.get("max_concurrent", self.default_max_concurrent),
+                ov.get("interval_seconds", self.default_interval),
+            )
+
+    def reset_scope_limits(self, scope_id: str) -> bool:
+        key = self._norm(scope_id)
+        with self._lock:
+            existed = key in self.overrides
+            self.overrides.pop(key, None)
+            if existed:
+                self._save_unlocked()
+            return existed
+
+    def sync_active_tasks(self, running_remote_ids: set[str]) -> None:
+        """與 Cloudreve 實際進行中的任務列表對齊，清理已結束或被外部取消的佔位。"""
+        with self._lock:
+            for scope, tids in list(self._active.items()):
+                kept = {tid for tid in tids if tid.startswith("__pending__") or tid in running_remote_ids}
+                if kept:
+                    self._active[scope] = kept
+                else:
+                    self._active.pop(scope, None)
+
+    def acquire_slot(self, scope_id: str, bypass: bool = False) -> tuple[bool, str, tuple[str, float | None] | None]:
+        """校驗並發與冷卻間隔並原子預留槽位。返回 (是否通過, 拒絕文案, 預留憑證)。"""
+        key = self._norm(scope_id) or "GLOBAL"
+        now = time.monotonic()
+        with self._lock:
+            ov = self.overrides.get(key) or {}
+            max_c = ov.get("max_concurrent", self.default_max_concurrent)
+            interval = ov.get("interval_seconds", self.default_interval)
+            active = self._active.setdefault(key, set())
+            prev_ts = self._last_submit.get(key)
+
+            if not bypass:
+                if interval > 0 and prev_ts is not None:
+                    elapsed = now - prev_ts
+                    if elapsed < interval:
+                        remain = max(1, int(interval - elapsed + 0.999))
+                        return (
+                            False,
+                            f"⏳ 提交過於頻繁，請等待 {remain} 秒後再提交下一個任務（當前提交間隔：{interval} 秒）。",
+                            None,
+                        )
+                if max_c > 0 and len(active) >= max_c:
+                    return (
+                        False,
+                        f"🚦 當前已有 {len(active)}/{max_c} 個進行中的離線任務，已達同時任務上限，請等待現有任務完成或取消後再試（發送「任務」查看進度）。",
+                        None,
+                    )
+
+            self._seq += 1
+            placeholder = f"__pending__{self._seq}"
+            active.add(placeholder)
+            self._last_submit[key] = now
+            return True, "", (placeholder, prev_ts)
+
+    def commit_slot(self, scope_id: str, placeholder: str, task_id: str) -> None:
+        key = self._norm(scope_id) or "GLOBAL"
+        with self._lock:
+            active = self._active.setdefault(key, set())
+            active.discard(placeholder)
+            if task_id:
+                active.add(task_id)
+
+    def rollback_slot(self, scope_id: str, placeholder: str, prev_ts: float | None) -> None:
+        key = self._norm(scope_id) or "GLOBAL"
+        with self._lock:
+            active = self._active.get(key)
+            if active is not None:
+                active.discard(placeholder)
+                if not active:
+                    self._active.pop(key, None)
+            if prev_ts is None:
+                self._last_submit.pop(key, None)
+            else:
+                self._last_submit[key] = prev_ts
+
+    def release_task(self, task_id: str) -> None:
+        if not task_id:
+            return
+        with self._lock:
+            for scope, tids in list(self._active.items()):
+                if task_id in tids:
+                    tids.discard(task_id)
+                    if not tids:
+                        self._active.pop(scope, None)
+
+    def summary(self, scope_id: str = "") -> str:
+        key = self._norm(scope_id)
+        now = time.monotonic()
+        with self._lock:
+            def fmt_c(n: int) -> str:
+                return f"{n} 個" if n > 0 else "不限"
+
+            def fmt_i(n: int) -> str:
+                return f"{n} 秒" if n > 0 else "無間隔"
+
+            lines = [
+                "⚙️ 離線任務限額配置：",
+                f"全局默認：同時最多 {fmt_c(self.default_max_concurrent)} ｜ 提交間隔 {fmt_i(self.default_interval)} ｜ 管理員免限：{'是' if self.admin_bypass else '否'}",
+            ]
+            if key:
+                ov = self.overrides.get(key)
+                mc = ov.get("max_concurrent", self.default_max_concurrent) if ov else self.default_max_concurrent
+                iv = ov.get("interval_seconds", self.default_interval) if ov else self.default_interval
+                active_cnt = len(self._active.get(key) or ())
+                last_ts = self._last_submit.get(key)
+                cd_remain = max(0, int(iv - (now - last_ts) + 0.999)) if (iv > 0 and last_ts is not None and (now - last_ts) < iv) else 0
+                tag = "（已單獨配置）" if ov else "（跟隨全局默認）"
+                lines.append(
+                    f"當前範圍 {tag}：同時最多 {fmt_c(mc)}（進行中 {active_cnt}）｜ 提交間隔 {fmt_i(iv)}"
+                    + (f"（冷卻剩餘 {cd_remain} 秒）" if cd_remain > 0 else "")
+                )
+            lines.append("💡 管理員可用：「設置並發 <數量>」「設置間隔 <秒數>」「限額 <並發> <間隔>」「限額 全局 <並發> <間隔>」「限額 重置」")
+            return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -414,16 +842,30 @@ HELP_TEXT = (
     "   @機器人 分享 <任務ID> — 為已完成任務生成分享鏈接\n"
     "   @機器人 取消 <任務ID> — 取消進行中的離線下載\n"
     "6. 番劇與字幕組查詢：\n"
-    "   @機器人 字幕組 3821 ｜ @機器人 番劇 3821 233"
+    "   @機器人 字幕組 3821 ｜ @機器人 番劇 3821 233\n"
+    "7. 白名單與管理員指令：\n"
+    "   @機器人 我的ID — 查看自身 OpenID 與當前群 ID\n"
+    "   @機器人 開啟白名單 / 關閉白名單 —（管理員）開啟或關閉本群白名單\n"
+    "   @機器人 加白 <用戶ID或@某人> / 刪白 <用戶ID或@某人> —（管理員）管理用戶白名單\n"
+    "   @機器人 白名單 —（管理員）查看當前白名單列表\n"
+    "8. 任務並發與冷卻限額：\n"
+    "   @機器人 限額 — 查看當前群並發上限與提交冷卻間隔\n"
+    "   @機器人 設置並發 [全局] <數量> —（管理員）設置同時最大任務數（0=不限）\n"
+    "   @機器人 設置間隔 [全局] <秒數> —（管理員）設置兩次提交最小間隔秒數（0=不限）\n"
+    "   @機器人 限額 [全局] <並發> <間隔> ｜ @機器人 限額 重置 —（管理員）快捷配置"
 )
 
 
 class AnimeBotHandler:
     def __init__(self, spider: MikanSpider, page_size: int = 5,
-                 cloudreve: CloudreveClient | None = None):
+                 cloudreve: CloudreveClient | None = None,
+                 whitelist: WhitelistManager | None = None,
+                 quota: TaskQuotaManager | None = None):
         self.spider = spider
         self.page_size = page_size
         self.cloudreve = cloudreve
+        self.whitelist = whitelist
+        self.quota = quota
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
@@ -543,6 +985,8 @@ class AnimeBotHandler:
 
                     status = str(task.get("status", "")).lower()
                     if status == "completed":
+                        if self.quota:
+                            self.quota.release_task(task_id)
                         try:
                             target_uri, target_name = self.cloudreve.resolve_task_target_uri(task)
                             share_url = self.cloudreve.create_share_link(target_uri)
@@ -566,6 +1010,8 @@ class AnimeBotHandler:
                         return
 
                     if status in ("error", "canceled"):
+                        if self.quota:
+                            self.quota.release_task(task_id)
                         err_msg = str(task.get("error") or "未知錯誤")
                         reply_fn(
                             f"❌ 離線下載失敗（狀態：{status}）\n"
@@ -612,8 +1058,94 @@ class AnimeBotHandler:
             extra += f" · {str(task['error'])[:60]}"
         return f"  [{tid}] ({status}) {name}\n      {extra}"
 
+    @staticmethod
+    def _quota_scope(ctx: CommandContext) -> str:
+        if ctx.group_id:
+            return ctx.group_id
+        if ctx.channel_id:
+            return f"CHANNEL:{ctx.channel_id}"
+        if ctx.user_id:
+            return f"C2C:{ctx.user_id}"
+        return "GLOBAL"
+
+    def _handle_quota_command(self, text: str, ctx: CommandContext) -> str | None:
+        """處理群任務並發與冷卻間隔的查詢及管理員配置指令；非限額指令返回 None。"""
+        if not self.quota:
+            return None
+
+        scope = self._quota_scope(ctx)
+        if re.fullmatch(r"/?(?:限額|限额|任務限制|任务限制|配額|配额|quota)(?:\s*(?:查看|狀態|状态|status))?", text, re.IGNORECASE):
+            return self.quota.summary(scope)
+
+        m_set_both = re.fullmatch(
+            r"/?(?:限額|限额|任務限制|任务限制|配額|配额|quota)\s+(?:(全局|global)\s+)?(\d+)\s+(\d+)",
+            text, re.IGNORECASE,
+        )
+        m_set_conc = re.fullmatch(
+            r"/?(?:(?:設置|设置)?(?:並發|并发)|(?:限額|限额|quota)\s+(?:並發|并发|max))\s+(?:(全局|global)\s+)?(\d+)",
+            text, re.IGNORECASE,
+        )
+        m_set_int = re.fullmatch(
+            r"/?(?:(?:設置|设置)?(?:間隔|间隔|冷卻|冷却)|(?:限額|限额|quota)\s+(?:間隔|间隔|冷卻|冷却|interval))\s+(?:(全局|global)\s+)?(\d+)",
+            text, re.IGNORECASE,
+        )
+        m_reset = re.fullmatch(
+            r"/?(?:限額|限额|任務限制|任务限制|配額|配额|quota)\s+(?:重置|恢復默認|恢复默认|reset)",
+            text, re.IGNORECASE,
+        )
+
+        if not any((m_set_both, m_set_conc, m_set_int, m_reset)):
+            return None
+
+        if self.whitelist and not self.whitelist.is_admin(ctx.user_id):
+            return "⛔ 僅管理員可修改任務並發與提交間隔配置。"
+
+        def fmt_c(n: int) -> str:
+            return f"{n} 個" if n > 0 else "不限"
+
+        def fmt_i(n: int) -> str:
+            return f"{n} 秒" if n > 0 else "無間隔"
+
+        if m_reset:
+            removed = self.quota.reset_scope_limits(scope)
+            mc, iv, _ = self.quota.get_limits(scope)
+            if removed:
+                return f"✅ 已重置本群自定義限額，恢復跟隨全局默認（同時最多 {fmt_c(mc)}，提交間隔 {fmt_i(iv)}）。"
+            return f"本群當前本就跟隨全局默認（同時最多 {fmt_c(mc)}，提交間隔 {fmt_i(iv)}）。"
+
+        if m_set_both:
+            is_global = bool(m_set_both.group(1))
+            mc_val = int(m_set_both.group(2))
+            iv_val = int(m_set_both.group(3))
+            if is_global:
+                mc, iv = self.quota.set_global_limits(mc_val, iv_val)
+                return f"✅ 已更新全局默認限額：每個群同時最多 {fmt_c(mc)}，兩次提交間隔 {fmt_i(iv)}。"
+            mc, iv = self.quota.set_scope_limits(scope, mc_val, iv_val)
+            return f"✅ 已更新本群限額：同時最多 {fmt_c(mc)}，兩次提交間隔 {fmt_i(iv)}。"
+
+        if m_set_conc:
+            is_global = bool(m_set_conc.group(1))
+            mc_val = int(m_set_conc.group(2))
+            if is_global:
+                mc, iv = self.quota.set_global_limits(max_concurrent=mc_val)
+                return f"✅ 已更新全局並發上限：每個群同時最多 {fmt_c(mc)}（當前提交間隔 {fmt_i(iv)}）。"
+            mc, iv = self.quota.set_scope_limits(scope, max_concurrent=mc_val)
+            return f"✅ 已更新本群並發上限：同時最多 {fmt_c(mc)}（當前提交間隔 {fmt_i(iv)}）。"
+
+        if m_set_int:
+            is_global = bool(m_set_int.group(1))
+            iv_val = int(m_set_int.group(2))
+            if is_global:
+                mc, iv = self.quota.set_global_limits(interval_seconds=iv_val)
+                return f"✅ 已更新全局提交間隔：{fmt_i(iv)}（當前並發上限 {fmt_c(mc)}）。"
+            mc, iv = self.quota.set_scope_limits(scope, interval_seconds=iv_val)
+            return f"✅ 已更新本群提交間隔：{fmt_i(iv)}（當前並發上限 {fmt_c(mc)}）。"
+
+        return None
+
     def _handle_download_command(self, session_key: str, arg: str,
-                                 reply_fn: Callable[[str], Any] | None) -> str:
+                                 reply_fn: Callable[[str], Any] | None,
+                                 ctx: CommandContext) -> str:
         if not self.cloudreve:
             return "尚未配置 Cloudreve 網盤，請先在 config.json 填寫 cloudreve 節點（base_url / email / password）。"
 
@@ -639,13 +1171,31 @@ class AnimeBotHandler:
         else:
             return "用法：下載 #序號（從上次搜索結果選擇）或 下載 magnet:?xt=urn:btih:..."
 
+        scope = self._quota_scope(ctx)
+        lease: tuple[str, float | None] | None = None
+        if self.quota:
+            try:
+                running = self.cloudreve.list_tasks(category="downloading", page_size=50)
+                self.quota.sync_active_tasks({str(t.get("id", "")) for t in running if t.get("id")})
+            except Exception as exc:
+                LOG.debug("同步 Cloudreve 進行中任務列表失敗（忽略繼續）: %s", exc)
+
+            bypass = bool(self.whitelist and self.whitelist.is_admin(ctx.user_id) and self.quota.admin_bypass)
+            ok, reject_msg, lease = self.quota.acquire_slot(scope, bypass=bypass)
+            if not ok:
+                return reject_msg
+
         try:
             task = self.cloudreve.create_remote_download(magnet_or_url)
         except Exception as exc:
+            if self.quota and lease:
+                self.quota.rollback_slot(scope, lease[0], lease[1])
             LOG.exception("提交 Cloudreve 離線下載失敗")
             return f"提交離線下載失敗：{exc}"
 
         task_id = str(task.get("id", ""))
+        if self.quota and lease:
+            self.quota.commit_slot(scope, lease[0], task_id)
         dst = normalize_cloudreve_uri(self.cloudreve.config.dst_uri)
         self._start_download_watcher(task_id, title, reply_fn)
         return (
@@ -708,20 +1258,151 @@ class AnimeBotHandler:
             return "尚未配置 Cloudreve 網盤。"
         try:
             self.cloudreve.cancel_download(task_id)
+            if self.quota:
+                self.quota.release_task(task_id)
             return f"🛑 已取消離線下載任務：{task_id}"
         except Exception as exc:
             return f"取消任務 [{task_id}] 失敗：{exc}"
 
+    def _handle_whitelist_command(self, text: str, ctx: CommandContext) -> str | None:
+        """處理身份查詢與管理員白名單控制指令；非白名單指令時返回 None。"""
+        # 所有人都可查詢自己的 ID，便於向管理員申請加白
+        if re.fullmatch(r"/?(?:我的id|我的ID|查看id|查看ID|whoami|id)", text, re.IGNORECASE):
+            wl = self.whitelist
+            lines = [f"你的用戶 ID：{ctx.user_id or '（未知）'}"]
+            if ctx.group_id:
+                lines.append(f"當前群 ID：{ctx.group_id}")
+            if ctx.channel_id:
+                lines.append(f"當前子頻道 ID：{ctx.channel_id}")
+            if wl:
+                role = "管理員" if wl.is_admin(ctx.user_id) else (
+                    "已授權" if wl.is_allowed(ctx.user_id, ctx.group_id, ctx.channel_id) else "未授權"
+                )
+                lines.append(f"權限狀態：{role}")
+            return "\n".join(lines)
+
+        if not self.whitelist:
+            return None
+
+        # 識別白名單管理指令
+        m_enable = re.fullmatch(
+            r"/?(?:開啟白名單|开启白名单|啟用白名單|启用白名单|開啟本群|开启本群|白名單\s*開|白名单\s*开)(?:\s+([A-Za-z0-9_-]+))?",
+            text, re.IGNORECASE,
+        )
+        m_disable = re.fullmatch(
+            r"/?(?:關閉白名單|关闭白名单|禁用白名單|禁用白名单|關閉本群|关闭本群|白名單\s*關|白名单\s*关)(?:\s+([A-Za-z0-9_-]+))?",
+            text, re.IGNORECASE,
+        )
+        m_list = re.fullmatch(r"/?(?:白名單|白名单|whitelist)(?:\s*(?:列表|狀態|状态|list|status))?", text, re.IGNORECASE)
+        m_add = re.match(r"^/?(?:加白|添加白名單|添加白名单|白名單\s*添加|白名单\s*添加)(?:\s+(.*))?$", text, re.IGNORECASE)
+        m_del = re.match(r"^/?(?:刪白|删白|移除白名單|移除白名单|刪除白名單|删除白名单|白名單\s*移除|白名单\s*移除|白名單\s*刪除|白名单\s*删除)(?:\s+(.*))?$", text, re.IGNORECASE)
+
+        if not any((m_enable, m_disable, m_list, m_add, m_del)):
+            return None
+
+        if not self.whitelist.is_admin(ctx.user_id):
+            return "⛔ 僅管理員可執行白名單管理指令。"
+
+        if m_list:
+            return self.whitelist.summary(current_group=ctx.group_id, current_channel=ctx.channel_id)
+
+        if m_enable:
+            explicit_id = (m_enable.group(1) or "").strip()
+            if explicit_id:
+                self.whitelist.add_group(explicit_id)
+                return f"✅ 已將群組 {explicit_id.upper()} 加入白名單。"
+            if ctx.group_id:
+                self.whitelist.add_group(ctx.group_id)
+                return f"✅ 已開啟本群白名單（群 ID：{ctx.group_id.upper()}），現在本群成員均可使用機器人。"
+            if ctx.channel_id:
+                self.whitelist.add_channel(ctx.channel_id)
+                return f"✅ 已開啟當前子頻道白名單（ID：{ctx.channel_id.upper()}）。"
+            return "請在群內發送「開啟白名單」，或指定群 ID：「開啟白名單 <群ID>」，或使用「加白 <用戶ID>」。"
+
+        if m_disable:
+            explicit_id = (m_disable.group(1) or "").strip()
+            if explicit_id:
+                removed = self.whitelist.remove_group(explicit_id)
+                return f"🛑 已從白名單移除群組 {explicit_id.upper()}。" if removed else f"群組 {explicit_id.upper()} 原本不在白名單中。"
+            if ctx.group_id:
+                removed = self.whitelist.remove_group(ctx.group_id)
+                return (
+                    f"🛑 已關閉本群白名單（群 ID：{ctx.group_id.upper()}），非管理員將無法繼續使用。"
+                    if removed else "本群原本尚未開啟白名單。"
+                )
+            if ctx.channel_id:
+                removed = self.whitelist.remove_channel(ctx.channel_id)
+                return "🛑 已關閉當前子頻道白名單。" if removed else "當前子頻道原本尚未開啟白名單。"
+            return "請在群內發送「關閉白名單」，或指定群 ID：「關閉白名單 <群ID>」。"
+
+        if m_add:
+            arg = (m_add.group(1) or "").strip()
+            m_grp = re.match(r"^(?:群|group)\s+([A-Za-z0-9_-]+)$", arg, re.IGNORECASE)
+            if m_grp:
+                gid = m_grp.group(1)
+                self.whitelist.add_group(gid)
+                return f"✅ 已將群組 {gid.upper()} 加入白名單。"
+            targets = [t for t in re.findall(r"[A-Za-z0-9_-]{6,}", arg)] or list(ctx.mentioned_ids)
+            if not targets:
+                return "用法：加白 <用戶ID>（群內可直接 @某人），或 加白 群 <群ID>"
+            for uid in targets:
+                self.whitelist.add_user(uid)
+            return f"✅ 已將以下用戶加入白名單：{', '.join(t.upper() for t in targets)}"
+
+        if m_del:
+            arg = (m_del.group(1) or "").strip()
+            m_grp = re.match(r"^(?:群|group)\s+([A-Za-z0-9_-]+)$", arg, re.IGNORECASE)
+            if m_grp:
+                gid = m_grp.group(1)
+                removed = self.whitelist.remove_group(gid)
+                return f"🛑 已從白名單移除群組 {gid.upper()}。" if removed else f"群組 {gid.upper()} 不在白名單中。"
+            targets = [t for t in re.findall(r"[A-Za-z0-9_-]{6,}", arg)] or list(ctx.mentioned_ids)
+            if not targets:
+                return "用法：刪白 <用戶ID>（群內可直接 @某人），或 刪白 群 <群ID>"
+            removed_list = [uid.upper() for uid in targets if self.whitelist.remove_user(uid)]
+            if not removed_list:
+                return "指定用戶不在白名單中。"
+            return f"🛑 已從白名單移除用戶：{', '.join(removed_list)}"
+
+        return None
+
     def handle_command(self, session_key: str, raw_content: str,
-                       reply_fn: Callable[[str], Any] | None = None) -> str:
+                       reply_fn: Callable[[str], Any] | None = None,
+                       ctx: CommandContext | None = None) -> str:
         text = self.clean_query_text(raw_content)
+        context = ctx or CommandContext()
+
+        # 優先處理身份查詢與管理員白名單控制指令
+        wl_reply = self._handle_whitelist_command(text, context)
+        if wl_reply is not None:
+            return wl_reply
+
+        # 白名單權限校驗：需管理員開啟本群白名單或將用戶加白後方可使用
+        if self.whitelist and not self.whitelist.is_allowed(context.user_id, context.group_id, context.channel_id):
+            if context.group_id:
+                return (
+                    "🔒 本群尚未開啟白名單權限，請聯繫管理員在群內發送「@機器人 開啟白名單」後再使用。\n"
+                    f"（你的用戶 ID：{context.user_id}）"
+                )
+            if context.channel_id:
+                return "🔒 當前子頻道尚未開啟白名單權限，請聯繫管理員發送「@機器人 開啟白名單」後再使用。"
+            return (
+                "🔒 你尚未在白名單中，無法使用機器人。\n"
+                f"請將你的用戶 ID 發送給管理員加白：{context.user_id}"
+            )
+
         if not text or text.lower() in ("help", "/help", "幫助", "/幫助", "帮助", "/帮助", "菜單", "菜单", "?"):
             return HELP_TEXT
 
-        # 0) Cloudreve 離線下載與任務管理指令
+        # 0) 任務並發與冷卻限額管理指令
+        quota_reply = self._handle_quota_command(text, context)
+        if quota_reply is not None:
+            return quota_reply
+
+        # 1) Cloudreve 離線下載與任務管理指令
         m_dl = re.match(r"^/?(?:下載|下载|dl|download)\s+(.+)$", text, re.IGNORECASE)
         if m_dl:
-            return self._handle_download_command(session_key, m_dl.group(1), reply_fn)
+            return self._handle_download_command(session_key, m_dl.group(1), reply_fn, context)
 
         if re.fullmatch(r"/?(?:任務|任务|進度|进度|tasks?|status)", text, re.IGNORECASE):
             return self._handle_list_tasks()
@@ -833,7 +1514,9 @@ class QQBotWebhookApp:
     def __init__(self, config: BotConfig,
                  client: QQBotClient | None = None,
                  spider: MikanSpider | None = None,
-                 cloudreve: CloudreveClient | None = None):
+                 cloudreve: CloudreveClient | None = None,
+                 whitelist: WhitelistManager | None = None,
+                 quota: TaskQuotaManager | None = None):
         if not config.app_id or not config.app_secret:
             raise ValueError("必須配置 app_id 與 app_secret（可通過環境變數 QQ_BOT_APP_ID / QQ_BOT_SECRET 或 config.json 設置）")
         self.config = config
@@ -847,7 +1530,31 @@ class QQBotWebhookApp:
             LOG.info("已啟用 Cloudreve v4 離線下載整合: %s -> %s", config.cloudreve.base_url, config.cloudreve.dst_uri)
         else:
             self.cloudreve = None
-        self.handler = AnimeBotHandler(self.spider, page_size=config.page_size, cloudreve=self.cloudreve)
+        if whitelist is not None:
+            self.whitelist: WhitelistManager | None = whitelist
+        else:
+            self.whitelist = WhitelistManager(
+                enabled=config.whitelist_enabled,
+                admin_ids=config.admin_ids,
+                storage_path=config.whitelist_file if config.whitelist_enabled else None,
+                initial_groups=config.allowed_groups,
+                initial_users=config.allowed_users,
+            )
+            if config.whitelist_enabled:
+                LOG.info(
+                    "已啟用白名單制度: admins=%d groups=%d users=%d file=%s",
+                    len(self.whitelist.admins), len(self.whitelist.groups),
+                    len(self.whitelist.users), config.whitelist_file,
+                )
+        self.quota = quota if quota is not None else TaskQuotaManager(config.task_limits)
+        LOG.info(
+            "任務限額配置: default_max_concurrent=%d default_interval=%ds admin_bypass=%s",
+            self.quota.default_max_concurrent, self.quota.default_interval, self.quota.admin_bypass,
+        )
+        self.handler = AnimeBotHandler(
+            self.spider, page_size=config.page_size,
+            cloudreve=self.cloudreve, whitelist=self.whitelist, quota=self.quota,
+        )
         self.dedup = TTLCache(maxsize=4096, ttl=3600.0)
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="qqbot-worker")
 
@@ -919,10 +1626,16 @@ class QQBotWebhookApp:
                 member_openid = str(author.get("member_openid") or author.get("id") or "")
                 if not group_openid:
                     return
+                mentioned_ids = [
+                    str(m.get("member_openid") or m.get("id") or "")
+                    for m in (d.get("mentions") or [])
+                    if isinstance(m, dict) and not m.get("is_you") and (m.get("member_openid") or m.get("id"))
+                ]
                 session_key = f"group:{group_openid}:{member_openid}"
+                ctx = CommandContext(user_id=member_openid, group_id=group_openid, mentioned_ids=mentioned_ids)
                 LOG.info("收到群消息 [%s] group=%s user=%s content=%r", event_type, group_openid, member_openid, content)
                 reply_fn = lambda text, gid=group_openid, mid=(msg_id or None): self.client.reply_group(gid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn)
+                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
                 reply_fn(reply_text)
 
             elif event_type == "C2C_MESSAGE_CREATE":
@@ -930,9 +1643,10 @@ class QQBotWebhookApp:
                 if not user_openid:
                     return
                 session_key = f"c2c:{user_openid}"
+                ctx = CommandContext(user_id=user_openid)
                 LOG.info("收到單聊消息 user=%s content=%r", user_openid, content)
                 reply_fn = lambda text, uid=user_openid, mid=(msg_id or None): self.client.reply_c2c(uid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn)
+                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
                 reply_fn(reply_text)
 
             elif event_type == "AT_MESSAGE_CREATE":
@@ -941,19 +1655,20 @@ class QQBotWebhookApp:
                 if not channel_id:
                     return
                 session_key = f"channel:{channel_id}:{user_id}"
+                ctx = CommandContext(user_id=user_id, channel_id=channel_id)
                 LOG.info("收到頻道@消息 channel=%s user=%s content=%r", channel_id, user_id, content)
                 reply_fn = lambda text, cid=channel_id, mid=(msg_id or None): self.client.reply_channel(cid, text, msg_id=mid)
-                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn)
+                reply_text = self.handler.handle_command(session_key, content, reply_fn=reply_fn, ctx=ctx)
                 reply_fn(reply_text)
 
             elif event_type == "GROUP_ADD_ROBOT":
                 group_openid = str(d.get("group_openid", ""))
                 if group_openid and event_id:
-                    self.client.reply_group(
-                        group_openid,
-                        "大家好！我是番劇搜索機器人，在群裡 @我 並輸入番劇名稱即可搜索磁力鏈接（發送「@我 幫助」查看完整用法）。",
-                        event_id=event_id,
-                    )
+                    if self.whitelist and self.whitelist.enabled and not self.whitelist.is_allowed("", group_id=group_openid):
+                        welcome = "大家好！我是番劇搜索機器人。本群目前尚未開啟白名單，請管理員在群內發送「@我 開啟白名單」後即可使用。"
+                    else:
+                        welcome = "大家好！我是番劇搜索機器人，在群裡 @我 並輸入番劇名稱即可搜索磁力鏈接（發送「@我 幫助」查看完整用法）。"
+                    self.client.reply_group(group_openid, welcome, event_id=event_id)
             else:
                 LOG.debug("未處理的事件類型: %s", event_type)
         except Exception:
@@ -969,6 +1684,9 @@ class QQBotWebhookApp:
             "/搜", "/search", "/番劇", "/番剧", "/字幕組", "/字幕组",
             "/幫助", "/帮助", "/help", "/下載", "/下载", "/dl",
             "/任務", "/任务", "/進度", "/进度", "/分享", "/share", "/取消", "/cancel",
+            "/開啟白名單", "/开启白名单", "/關閉白名單", "/关闭白名单",
+            "/白名單", "/白名单", "/加白", "/刪白", "/删白", "/我的id", "/我的ID",
+            "/限額", "/限额", "/設置並發", "/设置并发", "/設置間隔", "/设置间隔",
         ))
 
 

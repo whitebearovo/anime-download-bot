@@ -13,8 +13,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 仅复制运行时代码
 COPY mikan_spider.py cloudreve_client.py qq_bot.py config.example.json ./
 
-# 使用非 root 用户运行
-RUN useradd --create-home --shell /usr/sbin/nologin bot \
+# 使用非 root 用户运行并预建持久化数据目录（存放白名单等状态）
+RUN mkdir -p /app/data \
+    && useradd --create-home --shell /usr/sbin/nologin bot \
     && chown -R bot:bot /app
 USER bot
 

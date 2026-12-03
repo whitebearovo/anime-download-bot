@@ -13,6 +13,19 @@
   "workers": 8,
   "ssl_cert": null,
   "ssl_key": null,
+  "whitelist_enabled": true,
+  "admin_ids": [
+    "在此填入管理员OpenID"
+  ],
+  "whitelist_file": "data/whitelist.json",
+  "allowed_groups": [],
+  "allowed_users": [],
+  "task_limits": {
+    "max_concurrent_per_group": 3,
+    "submit_interval_seconds": 30,
+    "admin_bypass": true,
+    "limits_file": "data/task_limits.json"
+  },
   "cloudreve": {
     "enabled": true,
     "base_url": "https://pan.example.com",

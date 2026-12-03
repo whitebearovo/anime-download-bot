@@ -17,6 +17,7 @@ services:
       # - CLOUDREVE_DST=cloudreve://my/anime
     volumes:
       - ./config.json:/app/config.json:ro
+      - ./data:/app/data
     # 仅在切换为 Webhook 模式（--mode webhook）时需要映射端口：
     # ports:
     #   - "8080:8080"
