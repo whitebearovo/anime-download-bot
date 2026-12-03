@@ -94,6 +94,7 @@ class BotConfig:
     task_limits: "TaskLimitsConfig" = field(default_factory=lambda: TaskLimitsConfig())
     update_notify: "UpdateNotifyConfig" = field(default_factory=lambda: UpdateNotifyConfig())
     download_history_file: str = "data/download_history.json"
+    pending_tasks_file: str = "data/pending_tasks.json"
     keyboard: "KeyboardConfig" = field(default_factory=lambda: KeyboardConfig())
     cloudreve: CloudreveConfig = field(default_factory=CloudreveConfig)
 
@@ -150,6 +151,10 @@ class BotConfig:
         kb_raw = dict(data.get("keyboard") or {})
         if os.getenv("QQ_BOT_KEYBOARD_ENABLED") is not None:
             kb_raw["enabled"] = os.getenv("QQ_BOT_KEYBOARD_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+        if os.getenv("QQ_BOT_KEYBOARD_MODE"):
+            kb_raw["interaction_mode"] = os.getenv("QQ_BOT_KEYBOARD_MODE", "command").strip().lower()
+        if os.getenv("QQ_BOT_REPLACE_PREVIOUS") is not None:
+            kb_raw["replace_previous"] = os.getenv("QQ_BOT_REPLACE_PREVIOUS", "true").strip().lower() in ("1", "true", "yes", "on")
         if os.getenv("QQ_BOT_MARKDOWN_TEMPLATE_ID"):
             kb_raw["markdown_template_id"] = os.getenv("QQ_BOT_MARKDOWN_TEMPLATE_ID", "").strip()
         if os.getenv("QQ_BOT_KEYBOARD_TEMPLATE_ID"):
@@ -178,6 +183,7 @@ class BotConfig:
             task_limits=TaskLimitsConfig.from_dict(tl_raw),
             update_notify=UpdateNotifyConfig.from_dict(un_raw),
             download_history_file=str(os.getenv("QQ_BOT_HISTORY_FILE", data.get("download_history_file", "data/download_history.json"))),
+            pending_tasks_file=str(os.getenv("QQ_BOT_PENDING_TASKS_FILE", data.get("pending_tasks_file", "data/pending_tasks.json"))),
             keyboard=KeyboardConfig.from_dict(kb_raw),
             cloudreve=CloudreveConfig.from_dict(cr_raw),
         )
@@ -187,6 +193,8 @@ class BotConfig:
 class KeyboardConfig:
     """QQ 官方機器人內嵌消息按鈕（msg_type=2 Markdown + Keyboard）配置。"""
     enabled: bool = True
+    interaction_mode: str = "command"      # "command" (action.type=2) 或 "callback" (action.type=1 觸發 INTERACTION_CREATE)
+    replace_previous: bool = True          # 翻頁／切換字幕／刷新進度時自動撤回上一條舊面板，模擬原地重繪
     markdown_template_id: str = ""
     markdown_template_param: str = "content"
     keyboard_template_id: str = ""
@@ -196,8 +204,13 @@ class KeyboardConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> KeyboardConfig:
         d = data or {}
+        mode = str(d.get("interaction_mode", "command") or "command").strip().lower()
+        if mode not in ("command", "callback"):
+            mode = "command"
         return cls(
             enabled=bool(d.get("enabled", True)),
+            interaction_mode=mode,
+            replace_previous=bool(d.get("replace_previous", True)),
             markdown_template_id=str(d.get("markdown_template_id", "") or "").strip(),
             markdown_template_param=str(d.get("markdown_template_param", "content") or "content").strip(),
             keyboard_template_id=str(d.get("keyboard_template_id", "") or "").strip(),
@@ -208,9 +221,10 @@ class KeyboardConfig:
 
 @dataclass
 class BotReply:
-    """指令回覆對象，可同時攜帶純文本/Markdown 內容與 QQ 內嵌按鈕結構。"""
+    """指令回覆對象，可同時攜帶純文本/Markdown 內容、QQ 內嵌按鈕結構與面板替換鍵。"""
     text: str
     keyboard: dict[str, Any] | None = None
+    replace_key: str = ""
 
 
 @dataclass
@@ -639,6 +653,111 @@ class TaskLimitsConfig:
 
 
 # ---------------------------------------------------------------------------
+# 持久化進行中離線任務（用於機器人重啟後自動恢復跟蹤與補發分享）
+# ---------------------------------------------------------------------------
+@dataclass
+class PendingTask:
+    task_id: str
+    title: str = ""
+    scope_id: str = ""
+    chat_type: str = "group"       # "group" | "c2c" | "channel"
+    target_id: str = ""            # group_openid | user_openid | channel_id
+    msg_id: str = ""
+    info_hash: str = ""
+    search_keyword: str = ""
+    user_id: str = ""
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "title": self.title,
+            "scope_id": self.scope_id,
+            "chat_type": self.chat_type,
+            "target_id": self.target_id,
+            "msg_id": self.msg_id,
+            "info_hash": self.info_hash,
+            "search_keyword": self.search_keyword,
+            "user_id": self.user_id,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> PendingTask:
+        return cls(
+            task_id=str(d.get("task_id", "")).strip(),
+            title=str(d.get("title", "")).strip(),
+            scope_id=str(d.get("scope_id", "")).strip(),
+            chat_type=str(d.get("chat_type", "group")).strip().lower() or "group",
+            target_id=str(d.get("target_id", "")).strip(),
+            msg_id=str(d.get("msg_id", "")).strip(),
+            info_hash=str(d.get("info_hash", "")).strip().lower(),
+            search_keyword=str(d.get("search_keyword", "")).strip(),
+            user_id=str(d.get("user_id", "")).strip(),
+            created_at=float(d.get("created_at") or 0.0),
+        )
+
+
+class PendingTaskStore:
+    """線程安全的進行中離線任務持久化存儲，重啟後可自動恢復跟蹤與補發結果。"""
+
+    def __init__(self, storage_path: str | Path | None = "data/pending_tasks.json"):
+        self._lock = threading.Lock()
+        self.storage_path: Path | None = Path(storage_path) if storage_path else None
+        self._tasks: dict[str, PendingTask] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.storage_path or not self.storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            items = raw.get("tasks") if isinstance(raw, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("task_id"):
+                        pt = PendingTask.from_dict(item)
+                        self._tasks[pt.task_id] = pt
+        except Exception:
+            LOG.exception("讀取進行中任務記錄失敗: %s", self.storage_path)
+
+    def _save_unlocked(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"tasks": [pt.to_dict() for pt in self._tasks.values()]}
+            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.storage_path)
+        except Exception:
+            LOG.exception("保存進行中任務記錄失敗: %s", self.storage_path)
+
+    def upsert(self, pt: PendingTask) -> None:
+        if not pt.task_id:
+            return
+        if not pt.created_at:
+            pt.created_at = time.time()
+        with self._lock:
+            self._tasks[pt.task_id] = pt
+            self._save_unlocked()
+
+    def remove(self, task_id: str) -> bool:
+        if not task_id:
+            return False
+        with self._lock:
+            existed = task_id in self._tasks
+            if existed:
+                self._tasks.pop(task_id, None)
+                self._save_unlocked()
+            return existed
+
+    def list_all(self) -> list[PendingTask]:
+        with self._lock:
+            return list(self._tasks.values())
+
+
+# ---------------------------------------------------------------------------
 # 持久化白名單權限管理
 # ---------------------------------------------------------------------------
 @dataclass
@@ -647,6 +766,7 @@ class CommandContext:
     group_id: str = ""
     channel_id: str = ""
     mentioned_ids: list[str] = field(default_factory=list)
+    msg_id: str = ""
 
 
 class WhitelistManager:
@@ -948,6 +1068,14 @@ class TaskQuotaManager:
             active.discard(placeholder)
             if task_id:
                 active.add(task_id)
+
+    def restore_task(self, scope_id: str, task_id: str) -> None:
+        """重啟恢復時將仍在進行中的任務重新登記到對應群的活躍佔位中。"""
+        if not task_id:
+            return
+        key = self._norm(scope_id) or "GLOBAL"
+        with self._lock:
+            self._active.setdefault(key, set()).add(task_id)
 
     def rollback_slot(self, scope_id: str, placeholder: str, prev_ts: float | None) -> None:
         key = self._norm(scope_id) or "GLOBAL"
@@ -1381,6 +1509,32 @@ class QQBotClient:
                 return self._post_openapi(f"/channels/{channel_id}/messages", payload)
             raise
 
+    def ack_interaction(self, interaction_id: str, code: int = 0) -> dict[str, Any]:
+        """響應 INTERACTION_CREATE 互動按鈕回調，消除客戶端按鈕 loading 狀態（需在 3 秒內調用）。"""
+        return self._request_openapi("PUT", f"/interactions/{interaction_id}", {"code": code})
+
+    def recall_group_message(self, group_openid: str, message_id: str) -> bool:
+        """撤回群聊中機器人自己發送的舊消息（QQ 限制約 2 分鐘內），失敗時靜默忽略。"""
+        if not group_openid or not message_id:
+            return False
+        try:
+            self._request_openapi("DELETE", f"/v2/groups/{group_openid}/messages/{message_id}")
+            return True
+        except Exception as exc:
+            LOG.debug("撤回群舊消息失敗 (group=%s msg=%s): %s", group_openid, message_id, exc)
+            return False
+
+    def recall_c2c_message(self, user_openid: str, message_id: str) -> bool:
+        """撤回單聊中機器人自己發送的舊消息（QQ 限制約 2 分鐘內），失敗時靜默忽略。"""
+        if not user_openid or not message_id:
+            return False
+        try:
+            self._request_openapi("DELETE", f"/v2/users/{user_openid}/messages/{message_id}")
+            return True
+        except Exception as exc:
+            LOG.debug("撤回單聊舊消息失敗 (user=%s msg=%s): %s", user_openid, message_id, exc)
+            return False
+
 
 # ---------------------------------------------------------------------------
 # 番劇搜索指令解析與回覆生成
@@ -1461,7 +1615,8 @@ class AnimeBotHandler:
                  quota: TaskQuotaManager | None = None,
                  notifier: UpdateNotifier | None = None,
                  history: DownloadHistoryStore | None = None,
-                 keyboard_config: KeyboardConfig | None = None):
+                 keyboard_config: KeyboardConfig | None = None,
+                 pending_tasks: PendingTaskStore | None = None):
         self.spider = spider
         self.page_size = page_size
         self.cloudreve = cloudreve
@@ -1470,6 +1625,7 @@ class AnimeBotHandler:
         self.notifier = notifier
         self.history = history
         self.keyboard_config = keyboard_config or KeyboardConfig()
+        self.pending_tasks = pending_tasks
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
         self._task_titles = TTLCache(maxsize=512, ttl=86400.0)
         self._stop_event = threading.Event()
@@ -1490,6 +1646,15 @@ class AnimeBotHandler:
 
     def _make_cmd_button(self, btn_id: str, label: str, data: str, *,
                          style: int = 0, visited_label: str | None = None) -> dict[str, Any]:
+        is_callback = self.keyboard_config.interaction_mode == "callback"
+        action: dict[str, Any] = {
+            "type": 1 if is_callback else 2,
+            "permission": {"type": 2},
+            "data": data,
+            "unsupport_tips": f"當前 QQ 版本暫不支持按鈕，請直接回覆「{data}」",
+        }
+        if not is_callback:
+            action["enter"] = self.keyboard_config.auto_enter
         return {
             "id": btn_id,
             "render_data": {
@@ -1497,13 +1662,7 @@ class AnimeBotHandler:
                 "visited_label": visited_label or label,
                 "style": style,
             },
-            "action": {
-                "type": 2,
-                "permission": {"type": 2},
-                "data": data,
-                "enter": self.keyboard_config.auto_enter,
-                "unsupport_tips": f"當前 QQ 版本暫不支持按鈕，請直接回覆「{data}」",
-            },
+            "action": action,
         }
 
     def _build_page_keyboard(self, sess: SearchSession, page: int, total_pages: int,
@@ -1650,7 +1809,8 @@ class AnimeBotHandler:
                     lines.append(f"  [{b.id}] {b.title}")
                 lines.append("可發送「番劇 <ID>」嘗試按番劇 RSS 獲取。")
             kb = self._build_page_keyboard(sess, 1, 1, 0, 0) if sess.raw_torrents else None
-            return BotReply("\n".join(lines), keyboard=kb)
+            rkey = f"search:{sess.scope_id}" if sess.scope_id else ""
+            return BotReply("\n".join(lines), keyboard=kb, replace_key=rkey)
 
         total_pages = (total + self.page_size - 1) // self.page_size
         page = max(1, min(page, total_pages))
@@ -1690,7 +1850,8 @@ class AnimeBotHandler:
         elif self.cloudreve:
             lines.append("\n💡 回覆「下載 #序號」可推送到 Cloudreve 離線下載並自動回傳分享鏈接。")
         kb = self._build_page_keyboard(sess, page, total_pages, start, end)
-        return BotReply("\n".join(lines), keyboard=kb)
+        rkey = f"search:{sess.scope_id}" if sess.scope_id else ""
+        return BotReply("\n".join(lines), keyboard=kb, replace_key=rkey)
 
     def format_page(self, sess: SearchSession, page: int) -> str:
         return self.format_page_reply(sess, page).text
@@ -1713,6 +1874,75 @@ class AnimeBotHandler:
             blocks.append("\n".join(part))
         return "\n\n".join(blocks)
 
+    def _complete_and_notify_task(self, task: dict[str, Any], task_id: str, display_title: str,
+                                  reply_fn: Callable[[str], Any] | None,
+                                  *,
+                                  scope_id: str = "",
+                                  info_hash: str = "",
+                                  search_keyword: str = "",
+                                  user_id: str = "",
+                                  recovered: bool = False) -> None:
+        assert self.cloudreve is not None
+        if self.quota:
+            self.quota.release_task(task_id)
+        if self.pending_tasks:
+            self.pending_tasks.remove(task_id)
+        try:
+            target_uri, target_name = self.cloudreve.resolve_task_target_uri(task)
+            share_url = self.cloudreve.create_share_link(target_uri)
+            dl = ((task.get("summary") or {}).get("props") or {}).get("download") or {}
+            total_size = format_size(dl.get("total", 0)) if dl.get("total") else ""
+            if self.history and scope_id:
+                dl_hash = info_hash or str(dl.get("hash") or "").strip().lower()
+                self.history.record(DownloadRecord(
+                    scope_id=scope_id,
+                    share_url=share_url,
+                    title=display_title,
+                    target_name=target_name or display_title,
+                    target_uri=target_uri,
+                    info_hash=dl_hash,
+                    task_id=task_id,
+                    size=total_size,
+                    keyword=search_keyword,
+                    downloaded_by=user_id,
+                ))
+            header = "🎉 離線下載已完成（重啟後自動恢復檢測）！" if recovered else "🎉 離線下載完成！"
+            lines = [
+                header,
+                f"名稱：{target_name or display_title}",
+            ]
+            if total_size:
+                lines.append(f"大小：{total_size}")
+            lines.append(f"位置：{target_uri}")
+            lines.append(f"分享鏈接：{share_url}")
+            if reply_fn:
+                reply_fn("\n".join(lines))
+        except Exception as exc:
+            LOG.exception("任務 [%s] 完成後建立分享鏈接失敗", task_id)
+            if reply_fn:
+                reply_fn(
+                    f"✅ 離線下載完成（任務 ID: {task_id}），但自動創建分享鏈接失敗：{exc}\n"
+                    f"可稍後發送「分享 {task_id}」重試。"
+                )
+
+    def _fail_and_notify_task(self, task: dict[str, Any], task_id: str, display_title: str,
+                              reply_fn: Callable[[str], Any] | None,
+                              *, recovered: bool = False) -> None:
+        if self.quota:
+            self.quota.release_task(task_id)
+        if self.pending_tasks:
+            self.pending_tasks.remove(task_id)
+        status = str(task.get("status", "")).lower()
+        err_msg = str(task.get("error") or "未知錯誤")
+        prefix = "❌ 離線下載失敗（重啟後恢復檢測，狀態：" if recovered else "❌ 離線下載失敗（狀態："
+        if reply_fn:
+            reply_fn(
+                f"{prefix}{status}）\n"
+                f"任務 ID：{task_id}\n"
+                f"名稱：{display_title}\n"
+                f"原因：{err_msg}"
+            )
+
     def _start_download_watcher(self, task_id: str, display_title: str,
                                 reply_fn: Callable[[str], Any] | None,
                                 *,
@@ -1734,6 +1964,7 @@ class AnimeBotHandler:
             try:
                 while not self._stop_event.is_set() and time.monotonic() < deadline:
                     if self._stop_event.wait(poll):
+                        # 機器人正在停機/重啟：保留 pending_tasks 記錄，留待重啟後自動恢復
                         return
                     try:
                         task = self.cloudreve.get_task(task_id)
@@ -1745,60 +1976,26 @@ class AnimeBotHandler:
 
                     status = str(task.get("status", "")).lower()
                     if status == "completed":
-                        if self.quota:
-                            self.quota.release_task(task_id)
-                        try:
-                            target_uri, target_name = self.cloudreve.resolve_task_target_uri(task)
-                            share_url = self.cloudreve.create_share_link(target_uri)
-                            dl = ((task.get("summary") or {}).get("props") or {}).get("download") or {}
-                            total_size = format_size(dl.get("total", 0)) if dl.get("total") else ""
-                            if self.history and scope_id:
-                                dl_hash = info_hash or str(dl.get("hash") or "").strip().lower()
-                                self.history.record(DownloadRecord(
-                                    scope_id=scope_id,
-                                    share_url=share_url,
-                                    title=display_title,
-                                    target_name=target_name or display_title,
-                                    target_uri=target_uri,
-                                    info_hash=dl_hash,
-                                    task_id=task_id,
-                                    size=total_size,
-                                    keyword=search_keyword,
-                                    downloaded_by=user_id,
-                                ))
-                            lines = [
-                                "🎉 離線下載完成！",
-                                f"名稱：{target_name or display_title}",
-                            ]
-                            if total_size:
-                                lines.append(f"大小：{total_size}")
-                            lines.append(f"位置：{target_uri}")
-                            lines.append(f"分享鏈接：{share_url}")
-                            reply_fn("\n".join(lines))
-                        except Exception as exc:
-                            LOG.exception("任務 [%s] 完成後建立分享鏈接失敗", task_id)
-                            reply_fn(
-                                f"✅ 離線下載完成（任務 ID: {task_id}），但自動創建分享鏈接失敗：{exc}\n"
-                                f"可稍後發送「分享 {task_id}」重試。"
-                            )
+                        self._complete_and_notify_task(
+                            task, task_id, display_title, reply_fn,
+                            scope_id=scope_id, info_hash=info_hash,
+                            search_keyword=search_keyword, user_id=user_id,
+                            recovered=False,
+                        )
                         return
 
                     if status in ("error", "canceled"):
-                        if self.quota:
-                            self.quota.release_task(task_id)
-                        err_msg = str(task.get("error") or "未知錯誤")
-                        reply_fn(
-                            f"❌ 離線下載失敗（狀態：{status}）\n"
-                            f"任務 ID：{task_id}\n"
-                            f"名稱：{display_title}\n"
-                            f"原因：{err_msg}"
+                        self._fail_and_notify_task(
+                            task, task_id, display_title, reply_fn, recovered=False,
                         )
                         return
 
                 if not self._stop_event.is_set():
+                    if self.pending_tasks:
+                        self.pending_tasks.remove(task_id)
                     reply_fn(
                         f"⏳ 離線任務 [{task_id}] 仍在下載中（已超過自動跟蹤時長）。\n"
-                        f"稍後可發送「任務」查看進度，完成後發送「分享 {task_id}」獲取分享鏈接。"
+                        f"稍後可發送「進度 {task_id}」查看狀態，完成後發送「分享 {task_id}」獲取分享鏈接。"
                     )
             except Exception:
                 LOG.exception("離線下載任務跟蹤線程異常: task_id=%s", task_id)
@@ -1808,6 +2005,63 @@ class AnimeBotHandler:
 
         t = threading.Thread(target=_watch, name=f"cr-watch-{task_id}", daemon=True)
         t.start()
+
+    def recover_pending_tasks(self, reply_fn_factory: Callable[[PendingTask], Callable[[str], Any]]) -> dict[str, int]:
+        """重啟後恢復重啟前仍在進行的離線下載任務（重新掛載進度跟蹤、恢復群並發配額，並對停機期間已結束的任務補發通知）。"""
+        stats = {"resumed": 0, "completed": 0, "failed": 0, "cleaned": 0}
+        if not self.cloudreve or not self.pending_tasks:
+            return stats
+        pending = self.pending_tasks.list_all()
+        if not pending:
+            return stats
+
+        try:
+            active_list = self.cloudreve.list_tasks(category="downloading", page_size=50)
+            done_list = self.cloudreve.list_tasks(category="downloaded", page_size=50)
+        except Exception as exc:
+            LOG.warning("重啟恢復任務時查詢 Cloudreve 失敗（保留待恢復列表）: %s", exc)
+            return stats
+
+        active_map = {str(t.get("id", "")): t for t in active_list if t.get("id")}
+        done_map = {str(t.get("id", "")): t for t in done_list if t.get("id")}
+
+        for pt in pending:
+            rfn = reply_fn_factory(pt)
+            if pt.task_id in active_map:
+                if pt.title and not pt.title.lower().startswith(("magnet:", "http://", "https://")):
+                    self._task_titles.set(pt.task_id, pt.title)
+                if self.quota and pt.scope_id:
+                    self.quota.restore_task(pt.scope_id, pt.task_id)
+                self._start_download_watcher(
+                    pt.task_id, pt.title or pt.task_id, rfn,
+                    scope_id=pt.scope_id, info_hash=pt.info_hash,
+                    search_keyword=pt.search_keyword, user_id=pt.user_id,
+                )
+                stats["resumed"] += 1
+                LOG.info("已恢復重啟前進行中的離線任務: task_id=%s scope=%s title=%s", pt.task_id, pt.scope_id, pt.title)
+            elif pt.task_id in done_map:
+                task = done_map[pt.task_id]
+                status = str(task.get("status", "")).lower()
+                if status == "completed":
+                    self._complete_and_notify_task(
+                        task, pt.task_id, pt.title or pt.task_id, rfn,
+                        scope_id=pt.scope_id, info_hash=pt.info_hash,
+                        search_keyword=pt.search_keyword, user_id=pt.user_id,
+                        recovered=True,
+                    )
+                    stats["completed"] += 1
+                else:
+                    self._fail_and_notify_task(task, pt.task_id, pt.title or pt.task_id, rfn, recovered=True)
+                    stats["failed"] += 1
+            else:
+                self.pending_tasks.remove(pt.task_id)
+                stats["cleaned"] += 1
+
+        LOG.info(
+            "重啟任務恢復完成: resumed=%d completed=%d failed=%d cleaned=%d",
+            stats["resumed"], stats["completed"], stats["failed"], stats["cleaned"],
+        )
+        return stats
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
@@ -2146,6 +2400,28 @@ class AnimeBotHandler:
             self._task_titles.set(task_id, title)
         if self.quota and lease:
             self.quota.commit_slot(scope, lease[0], task_id)
+        if self.pending_tasks and task_id:
+            if ctx.group_id:
+                p_chat, p_target = "group", ctx.group_id
+            elif ctx.channel_id:
+                p_chat, p_target = "channel", ctx.channel_id
+            elif ctx.user_id:
+                p_chat, p_target = "c2c", ctx.user_id
+            else:
+                p_chat, p_target = "", ""
+            if p_target:
+                self.pending_tasks.upsert(PendingTask(
+                    task_id=task_id,
+                    title=title,
+                    scope_id=scope,
+                    chat_type=p_chat,
+                    target_id=p_target,
+                    msg_id=ctx.msg_id,
+                    info_hash=info_hash,
+                    search_keyword=search_keyword,
+                    user_id=ctx.user_id,
+                    created_at=time.time(),
+                ))
         dst = normalize_cloudreve_uri(self.cloudreve.config.dst_uri)
         self._start_download_watcher(
             task_id, title, reply_fn,
@@ -2261,7 +2537,8 @@ class AnimeBotHandler:
             lines.append("\n（暫無歷史離線任務記錄）")
 
         lines.append("\n💡 「進度 <任務ID>」看詳情 ｜ 「分享 <任務ID>」建分享 ｜ 「取消 <任務ID>」取消任務")
-        return BotReply("\n".join(lines), keyboard=self._build_tasks_keyboard(bool(enriched)))
+        rkey = f"tasks:{scope}" if scope else ""
+        return BotReply("\n".join(lines), keyboard=self._build_tasks_keyboard(bool(enriched)), replace_key=rkey)
 
     def _handle_list_tasks(self, ctx: CommandContext | None = None) -> str:
         return self._handle_list_tasks_reply(ctx).text
@@ -2416,6 +2693,8 @@ class AnimeBotHandler:
             self.cloudreve.cancel_download(task_id)
             if self.quota:
                 self.quota.release_task(task_id)
+            if self.pending_tasks:
+                self.pending_tasks.remove(task_id)
             return f"🛑 已取消離線下載任務：{task_id}"
         except Exception as exc:
             return f"取消任務 [{task_id}] 失敗：{exc}"
@@ -2901,7 +3180,8 @@ class QQBotWebhookApp:
                  whitelist: WhitelistManager | None = None,
                  quota: TaskQuotaManager | None = None,
                  notifier: UpdateNotifier | None = None,
-                 history: DownloadHistoryStore | None = None):
+                 history: DownloadHistoryStore | None = None,
+                 pending_tasks: PendingTaskStore | None = None):
         if not config.app_id or not config.app_secret:
             raise ValueError("必須配置 app_id 與 app_secret（可通過環境變數 QQ_BOT_APP_ID / QQ_BOT_SECRET 或 config.json 設置）")
         self.config = config
@@ -2942,14 +3222,90 @@ class QQBotWebhookApp:
             config.update_notify, self.client, whitelist=self.whitelist,
         )
         self.history = history if history is not None else DownloadHistoryStore(config.download_history_file)
+        self.pending_tasks = pending_tasks if pending_tasks is not None else PendingTaskStore(config.pending_tasks_file)
         self.handler = AnimeBotHandler(
             self.spider, page_size=config.page_size,
             cloudreve=self.cloudreve, whitelist=self.whitelist,
             quota=self.quota, notifier=self.notifier, history=self.history,
-            keyboard_config=config.keyboard,
+            keyboard_config=config.keyboard, pending_tasks=self.pending_tasks,
         )
         self.dedup = TTLCache(maxsize=4096, ttl=3600.0)
+        self._panel_messages = TTLCache(maxsize=1024, ttl=120.0)
+        self._recover_lock = threading.Lock()
+        self._recovered_tasks = False
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="qqbot-worker")
+
+    def _make_recovery_reply_fn(self, pt: PendingTask) -> Callable[[str], Any]:
+        """構造重啟恢復任務用的回覆函數：仍在 60 分鐘被動回覆有效期內優先被動回覆，失敗或超期自動降級為主動發送。"""
+        def _send(text: str) -> Any:
+            can_passive = bool(pt.msg_id and pt.created_at > 0 and (time.time() - pt.created_at) < 3500)
+            if can_passive:
+                # 跳過重啟前提交確認已佔用的 msg_seq=1，降低序號衝突風險
+                if self.client._seq_cache.get(pt.msg_id) is None:
+                    self.client._seq_cache.next_seq(pt.msg_id)
+                try:
+                    if pt.chat_type == "group":
+                        return self.client.reply_group(pt.target_id, text, msg_id=pt.msg_id)
+                    if pt.chat_type == "c2c":
+                        return self.client.reply_c2c(pt.target_id, text, msg_id=pt.msg_id)
+                    if pt.chat_type == "channel":
+                        return self.client.reply_channel(pt.target_id, text, msg_id=pt.msg_id)
+                except Exception as exc:
+                    LOG.warning("恢復任務 [%s] 被動回覆失敗，自動降級為主動推送: %s", pt.task_id, exc)
+            if pt.chat_type == "group":
+                return self.client.reply_group(pt.target_id, text)
+            if pt.chat_type == "c2c":
+                return self.client.reply_c2c(pt.target_id, text)
+            if pt.chat_type == "channel":
+                return self.client.reply_channel(pt.target_id, text)
+            return None
+        return _send
+
+    def recover_pending_tasks(self, force: bool = False) -> dict[str, int]:
+        with self._recover_lock:
+            if self._recovered_tasks and not force:
+                return {"resumed": 0, "completed": 0, "failed": 0, "cleaned": 0}
+            self._recovered_tasks = True
+        try:
+            return self.handler.recover_pending_tasks(self._make_recovery_reply_fn)
+        except Exception:
+            LOG.exception("重啟恢復離線任務異常")
+            return {"resumed": 0, "completed": 0, "failed": 0, "cleaned": 0}
+
+    def _send_reply_with_replace(self, chat_type: str, target_id: str, bot_reply: BotReply,
+                                 *, msg_id: str | None = None, event_id: str | None = None) -> dict[str, Any]:
+        """發送回覆；若為可替換面板且啟用 replace_previous，則在發送新頁後自動撤回 2 分鐘內的舊面板消息。"""
+        panel_key = f"{chat_type}:{target_id}:{bot_reply.replace_key}" if bot_reply.replace_key else ""
+        prev_entry: tuple[str, float] | None = None
+        if panel_key and self.config.keyboard.replace_previous:
+            prev_entry = self._panel_messages.get(panel_key)
+
+        if chat_type == "group":
+            resp = self.client.reply_group(
+                target_id, bot_reply.text, msg_id=msg_id, event_id=event_id, keyboard=bot_reply.keyboard,
+            )
+        elif chat_type == "c2c":
+            resp = self.client.reply_c2c(
+                target_id, bot_reply.text, msg_id=msg_id, event_id=event_id, keyboard=bot_reply.keyboard,
+            )
+        else:
+            resp = self.client.reply_channel(
+                target_id, bot_reply.text, msg_id=msg_id, keyboard=bot_reply.keyboard,
+            )
+
+        new_msg_id = str((resp or {}).get("id") or "")
+        now = time.monotonic()
+        if prev_entry is not None:
+            old_msg_id, old_ts = prev_entry
+            if old_msg_id and old_msg_id != new_msg_id and (now - old_ts) < 115.0:
+                if chat_type == "group":
+                    self.client.recall_group_message(target_id, old_msg_id)
+                elif chat_type == "c2c":
+                    self.client.recall_c2c_message(target_id, old_msg_id)
+
+        if panel_key and new_msg_id:
+            self._panel_messages.set(panel_key, (new_msg_id, now))
+        return resp
 
     def notify_update_if_needed(self) -> None:
         if not self.notifier:
@@ -3033,22 +3389,22 @@ class QQBotWebhookApp:
                     if isinstance(m, dict) and not m.get("is_you") and (m.get("member_openid") or m.get("id"))
                 ]
                 session_key = f"group:{group_openid}:{member_openid}"
-                ctx = CommandContext(user_id=member_openid, group_id=group_openid, mentioned_ids=mentioned_ids)
+                ctx = CommandContext(user_id=member_openid, group_id=group_openid, mentioned_ids=mentioned_ids, msg_id=msg_id)
                 LOG.info("收到群消息 [%s] group=%s user=%s content=%r", event_type, group_openid, member_openid, content)
                 reply_fn = lambda text, gid=group_openid, mid=(msg_id or None): self.client.reply_group(gid, text, msg_id=mid)
                 bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                self.client.reply_group(group_openid, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
+                self._send_reply_with_replace("group", group_openid, bot_reply, msg_id=(msg_id or None))
 
             elif event_type == "C2C_MESSAGE_CREATE":
                 user_openid = str(author.get("user_openid") or author.get("id") or "")
                 if not user_openid:
                     return
                 session_key = f"c2c:{user_openid}"
-                ctx = CommandContext(user_id=user_openid)
+                ctx = CommandContext(user_id=user_openid, msg_id=msg_id)
                 LOG.info("收到單聊消息 user=%s content=%r", user_openid, content)
                 reply_fn = lambda text, uid=user_openid, mid=(msg_id or None): self.client.reply_c2c(uid, text, msg_id=mid)
                 bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                self.client.reply_c2c(user_openid, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
+                self._send_reply_with_replace("c2c", user_openid, bot_reply, msg_id=(msg_id or None))
 
             elif event_type == "AT_MESSAGE_CREATE":
                 channel_id = str(d.get("channel_id", ""))
@@ -3056,11 +3412,57 @@ class QQBotWebhookApp:
                 if not channel_id:
                     return
                 session_key = f"channel:{channel_id}:{user_id}"
-                ctx = CommandContext(user_id=user_id, channel_id=channel_id)
+                ctx = CommandContext(user_id=user_id, channel_id=channel_id, msg_id=msg_id)
                 LOG.info("收到頻道@消息 channel=%s user=%s content=%r", channel_id, user_id, content)
                 reply_fn = lambda text, cid=channel_id, mid=(msg_id or None): self.client.reply_channel(cid, text, msg_id=mid)
                 bot_reply = self.handler.handle_command_reply(session_key, content, reply_fn=reply_fn, ctx=ctx)
-                self.client.reply_channel(channel_id, bot_reply.text, msg_id=(msg_id or None), keyboard=bot_reply.keyboard)
+                self._send_reply_with_replace("channel", channel_id, bot_reply, msg_id=(msg_id or None))
+
+            elif event_type == "INTERACTION_CREATE":
+                interaction_id = str(d.get("id") or "")
+                data_obj = d.get("data") or {}
+                resolved = data_obj.get("resolved") or {}
+                button_data = str(
+                    resolved.get("button_data")
+                    or data_obj.get("button_data")
+                    or resolved.get("button_id")
+                    or ""
+                ).strip()
+                if interaction_id:
+                    try:
+                        self.client.ack_interaction(interaction_id, code=0)
+                    except Exception as exc:
+                        LOG.warning("響應 INTERACTION_CREATE 失敗 (id=%s): %s", interaction_id, exc)
+                if not button_data:
+                    return
+                group_openid = str(d.get("group_openid") or "")
+                user_openid = str(d.get("group_member_openid") or d.get("user_openid") or "")
+                channel_id = str(d.get("channel_id") or "")
+                chat_type = int(d.get("chat_type") or 0)
+                if group_openid or chat_type == 1:
+                    if not group_openid:
+                        return
+                    session_key = f"group:{group_openid}:{user_openid}"
+                    ctx = CommandContext(user_id=user_openid, group_id=group_openid)
+                    LOG.info("收到群按鈕回調 group=%s user=%s data=%r", group_openid, user_openid, button_data)
+                    reply_fn = lambda text, gid=group_openid, eid=(interaction_id or None): self.client.reply_group(gid, text, event_id=eid)
+                    bot_reply = self.handler.handle_command_reply(session_key, button_data, reply_fn=reply_fn, ctx=ctx)
+                    self._send_reply_with_replace("group", group_openid, bot_reply, event_id=(interaction_id or None))
+                elif user_openid or chat_type == 2:
+                    if not user_openid:
+                        return
+                    session_key = f"c2c:{user_openid}"
+                    ctx = CommandContext(user_id=user_openid)
+                    LOG.info("收到單聊按鈕回調 user=%s data=%r", user_openid, button_data)
+                    reply_fn = lambda text, uid=user_openid, eid=(interaction_id or None): self.client.reply_c2c(uid, text, event_id=eid)
+                    bot_reply = self.handler.handle_command_reply(session_key, button_data, reply_fn=reply_fn, ctx=ctx)
+                    self._send_reply_with_replace("c2c", user_openid, bot_reply, event_id=(interaction_id or None))
+                elif channel_id:
+                    session_key = f"channel:{channel_id}:{user_openid}"
+                    ctx = CommandContext(user_id=user_openid, channel_id=channel_id)
+                    reply_fn = lambda text, cid=channel_id: self.client.reply_channel(cid, text)
+                    bot_reply = self.handler.handle_command_reply(session_key, button_data, reply_fn=reply_fn, ctx=ctx)
+                    self._send_reply_with_replace("channel", channel_id, bot_reply)
 
             elif event_type == "GROUP_ADD_ROBOT":
                 group_openid = str(d.get("group_openid", ""))
@@ -3232,6 +3634,7 @@ class QQBotWebSocketRunner:
                                 user.get("username", ""), user.get("id", ""), self.session_id, self.intents,
                             )
                             self.app.executor.submit(self.app.notify_update_if_needed)
+                            self.app.executor.submit(self.app.recover_pending_tasks)
                         elif t == "RESUMED":
                             LOG.info("WebSocket 會話恢復成功 (RESUMED)")
                         else:
@@ -3275,6 +3678,12 @@ class QQBotWebSocketRunner:
                 if code == 4009:
                     self.should_resume = True
                 elif code in (4013, 4014):
+                    if self.intents & INTENT_INTERACTION:
+                        self.intents &= ~INTENT_INTERACTION
+                        self.session_id = None
+                        self.should_resume = False
+                        LOG.warning("intents 包含互動事件 (1<<26) 但無權限 (code=%s)，自動移除並重試 (intents=%d)", code, self.intents)
+                        continue
                     if not self._tried_fallback_intents and self.intents == DEFAULT_INTENTS:
                         self._tried_fallback_intents = True
                         self.intents = INTENT_GROUP_AND_C2C
@@ -3369,6 +3778,7 @@ def main() -> None:
             scheme, cfg.host, cfg.port, cfg.webhook_path, cfg.app_id,
         )
         app.executor.submit(app.notify_update_if_needed)
+        app.executor.submit(app.recover_pending_tasks)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

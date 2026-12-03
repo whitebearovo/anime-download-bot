@@ -27,6 +27,8 @@ from qq_bot import (
     DownloadHistoryStore,
     DownloadRecord,
     KeyboardConfig,
+    PendingTask,
+    PendingTaskStore,
     QQBotClient,
     QQBotSigner,
     QQBotWebhookApp,
@@ -92,6 +94,8 @@ class MockQQPlatform:
     def __init__(self) -> None:
         self.token_calls = 0
         self.sent_messages: list[tuple[str, dict]] = []
+        self.acked_interactions: list[tuple[str, dict]] = []
+        self.recalled_messages: list[str] = []
         self.reject_url_once = False
         self.reject_markdown_code = 0
         self.markdown_reject_calls = 0
@@ -131,6 +135,28 @@ class MockQQPlatform:
                 parent.event.set()
                 self._json(200, {"id": f"MSG_{len(parent.sent_messages)}", "timestamp": "2026-12-01T17:45:00+08:00"})
 
+            def do_PUT(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                auth = self.headers.get("Authorization", "")
+                if auth != "QQBot MOCK_TOKEN_123":
+                    self._json(401, {"err_code": 11243, "message": "invalid token"})
+                    return
+                if self.path.startswith("/interactions/"):
+                    iid = self.path.rsplit("/", 1)[-1]
+                    parent.acked_interactions.append((iid, body))
+                    self._json(200, {})
+                    return
+                self._json(404, {"err_code": 404, "message": "not found"})
+
+            def do_DELETE(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                if auth != "QQBot MOCK_TOKEN_123":
+                    self._json(401, {"err_code": 11243, "message": "invalid token"})
+                    return
+                parent.recalled_messages.append(self.path)
+                self._json(200, {})
+
             def _json(self, code: int, obj: dict) -> None:
                 raw = json.dumps(obj).encode("utf-8")
                 self.send_response(code)
@@ -169,7 +195,8 @@ class QQBotWebhookTest(unittest.TestCase):
             whitelist_enabled=False,
             update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
             download_history_file="",
-            keyboard=KeyboardConfig(enabled=False),
+            pending_tasks_file="",
+            keyboard=KeyboardConfig(enabled=False, replace_previous=False),
         )
         base = f"http://127.0.0.1:{self.mock_qq.port}"
         client = QQBotClient(
@@ -516,7 +543,8 @@ class CloudreveIntegrationTest(unittest.TestCase):
             task_limits=TaskLimitsConfig(max_concurrent_per_group=0, submit_interval_seconds=0, limits_file=""),
             update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
             download_history_file="",
-            keyboard=KeyboardConfig(enabled=False),
+            pending_tasks_file="",
+            keyboard=KeyboardConfig(enabled=False, replace_previous=False),
             cloudreve=cr_cfg,
         )
         qq_base = f"http://127.0.0.1:{self.mock_qq.port}"
@@ -1227,6 +1255,187 @@ class DownloadHistoryTest(unittest.TestCase):
             self.assertEqual(sent_cd["msg_type"], 0)
             self.assertEqual(sent_cd["msg_seq"], 1)
         finally:
+            mock_qq.close()
+
+    def test_14_panel_auto_recall_replace_and_interaction_callback(self) -> None:
+        mock_qq = MockQQPlatform()
+        try:
+            base = f"http://127.0.0.1:{mock_qq.port}"
+            cfg = BotConfig(
+                app_id="11111111",
+                app_secret="DG5g3B4j9X2KOErG",
+                page_size=3,
+                workers=2,
+                whitelist_enabled=False,
+                update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
+                download_history_file="",
+                pending_tasks_file="",
+                keyboard=KeyboardConfig(enabled=True, interaction_mode="callback", replace_previous=True),
+            )
+            client = QQBotClient("11111111", "DG5g3B4j9X2KOErG", api_base=base, token_url=f"{base}/app/getAppAccessToken")
+            app = QQBotWebhookApp(cfg, client=client, spider=FakeSpider())
+            try:
+                # 1. 發起搜索（下發第 1 頁 MSG_1，按鈕為回調型 action.type=1）
+                app._process_event("GROUP_AT_MESSAGE_CREATE", {
+                    "id": "IN_MSG_1",
+                    "group_openid": "GRP_REP",
+                    "content": " 葬送的芙莉莲 ",
+                    "author": {"member_openid": "U1"},
+                }, "EV_1")
+                self.assertEqual(len(mock_qq.sent_messages), 1)
+                _, m1 = mock_qq.sent_messages[-1]
+                self.assertEqual(m1["msg_type"], 2)
+                btn_next = m1["keyboard"]["content"]["rows"][0]["buttons"][0]
+                self.assertEqual(btn_next["action"]["type"], 1)
+                self.assertNotIn("enter", btn_next["action"])
+                self.assertEqual(btn_next["action"]["data"], "p2")
+                self.assertEqual(mock_qq.recalled_messages, [])
+
+                # 2. 點擊按鈕觸發 INTERACTION_CREATE (p2)：必須回執 PUT /interactions/INT_001，發新頁 MSG_2 並自動撤回舊頁 MSG_1
+                app._process_event("INTERACTION_CREATE", {
+                    "id": "INT_001",
+                    "chat_type": 1,
+                    "group_openid": "GRP_REP",
+                    "group_member_openid": "U2",
+                    "data": {"resolved": {"button_data": "p2", "button_id": "next_2"}},
+                }, "EV_INT_1")
+                self.assertEqual(mock_qq.acked_interactions, [("INT_001", {"code": 0})])
+                self.assertEqual(len(mock_qq.sent_messages), 2)
+                _, m2 = mock_qq.sent_messages[-1]
+                self.assertEqual(m2["event_id"], "INT_001")
+                self.assertIn("第 2/3 頁", m2["markdown"]["content"])
+                self.assertEqual(mock_qq.recalled_messages, ["/v2/groups/GRP_REP/messages/MSG_1"])
+
+                # 3. 再次點擊 p3：應自動撤回 MSG_2
+                app._process_event("INTERACTION_CREATE", {
+                    "id": "INT_002",
+                    "chat_type": 1,
+                    "group_openid": "GRP_REP",
+                    "group_member_openid": "U2",
+                    "data": {"resolved": {"button_data": "p3", "button_id": "next_3"}},
+                }, "EV_INT_2")
+                self.assertEqual(mock_qq.recalled_messages, [
+                    "/v2/groups/GRP_REP/messages/MSG_1",
+                    "/v2/groups/GRP_REP/messages/MSG_2",
+                ])
+            finally:
+                app.shutdown()
+        finally:
+            mock_qq.close()
+
+    def test_15_restart_pending_task_recovery_resumed_and_completed(self) -> None:
+        mock_qq = MockQQPlatform()
+        mock_cr = MockCloudreveServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pending_path = Path(tmpdir) / "pending_tasks.json"
+                history_path = Path(tmpdir) / "download_history.json"
+
+                cr_cfg = CloudreveConfig(
+                    enabled=True,
+                    base_url=f"http://127.0.0.1:{mock_cr.port}",
+                    email="bot@example.com",
+                    password="secret",
+                    dst_uri="cloudreve://my/anime",
+                    poll_interval=1,
+                    watch_timeout=30,
+                )
+                cr_cfg.poll_interval = 0.2  # type: ignore[assignment]
+
+                # 場景 A：重啟前有一個仍在下載中的任務 agr0hj 持久化在 pending_tasks.json
+                cr_client = CloudreveClient(cr_cfg)
+                cr_client.create_remote_download("magnet:?xt=urn:btih:" + "1" * 40)
+                pre_store = PendingTaskStore(pending_path)
+                pre_store.upsert(PendingTask(
+                    task_id="agr0hj",
+                    title="[喵萌奶茶屋] 葬送的芙莉蓮 [01][1080p][簡日雙語]",
+                    scope_id="GRP_REC",
+                    chat_type="group",
+                    target_id="GRP_REC",
+                    msg_id="MSG_BEFORE_RESTART",
+                    info_hash="1" * 40,
+                    search_keyword="葬送的芙莉蓮",
+                    user_id="U_REC",
+                    created_at=time.time(),
+                ))
+
+                # 模擬重啟：建立全新 QQBotWebhookApp 並執行 recover_pending_tasks()
+                qq_base = f"http://127.0.0.1:{mock_qq.port}"
+                bot_cfg = BotConfig(
+                    app_id="11111111",
+                    app_secret="DG5g3B4j9X2KOErG",
+                    whitelist_enabled=False,
+                    task_limits=TaskLimitsConfig(max_concurrent_per_group=2, submit_interval_seconds=0, limits_file=""),
+                    update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
+                    download_history_file=str(history_path),
+                    pending_tasks_file=str(pending_path),
+                    keyboard=KeyboardConfig(enabled=False, replace_previous=False),
+                    cloudreve=cr_cfg,
+                )
+                qq_client = QQBotClient("11111111", "DG5g3B4j9X2KOErG", api_base=qq_base, token_url=f"{qq_base}/app/getAppAccessToken")
+                app1 = QQBotWebhookApp(bot_cfg, client=qq_client, spider=FakeSpider(), cloudreve=cr_client)
+                try:
+                    stats = app1.recover_pending_tasks()
+                    self.assertEqual(stats["resumed"], 1)
+                    # 重啟後群並發槽位與友好標題已恢復
+                    self.assertIn("agr0hj", app1.quota.get_scope_task_ids("GRP_REC"))
+                    self.assertEqual(app1.handler._task_titles.get("agr0hj"), "[喵萌奶茶屋] 葬送的芙莉蓮 [01][1080p][簡日雙語]")
+
+                    # 等待恢復後的監控線程在下次輪詢完成下載、回傳分享鏈接並清理 pending_tasks.json
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not mock_qq.sent_messages:
+                        time.sleep(0.1)
+                    self.assertEqual(len(mock_qq.sent_messages), 1)
+                    _, msg_done = mock_qq.sent_messages[-1]
+                    self.assertEqual(msg_done["msg_id"], "MSG_BEFORE_RESTART")
+                    self.assertEqual(msg_done["msg_seq"], 2)  # 避開重啟前的 msg_seq=1
+                    self.assertIn("https://pan.example.com/s/g2guA", msg_done["content"])
+
+                    # 已寫入群下載歷史，並從 pending_tasks.json 移除且釋放群配額
+                    hist_reloaded = DownloadHistoryStore(history_path)
+                    self.assertIsNotNone(hist_reloaded.find_by_hash("GRP_REC", "1" * 40))
+                    self.assertEqual(PendingTaskStore(pending_path).list_all(), [])
+                    self.assertEqual(app1.quota.get_scope_task_ids("GRP_REC"), set())
+                finally:
+                    app1.shutdown()
+
+                # 場景 B：停機期間任務已經完成 (agr0hj 已處於 completed) + 一個外部已刪除的失效任務 gone_old
+                pre_store2 = PendingTaskStore(pending_path)
+                pre_store2.upsert(PendingTask(
+                    task_id="agr0hj",
+                    title="[喵萌奶茶屋] 葬送的芙莉蓮 [01][1080p][簡日雙語]",
+                    scope_id="GRP_REC_2",
+                    chat_type="group",
+                    target_id="GRP_REC_2",
+                    msg_id="",
+                    info_hash="2" * 40,
+                    search_keyword="葬送的芙莉蓮",
+                    user_id="U_REC2",
+                    created_at=time.time() - 4000,
+                ))
+                pre_store2.upsert(PendingTask(
+                    task_id="gone_old",
+                    title="已消失的舊任務",
+                    scope_id="GRP_REC_2",
+                    chat_type="group",
+                    target_id="GRP_REC_2",
+                ))
+                qq_client2 = QQBotClient("11111111", "DG5g3B4j9X2KOErG", api_base=qq_base, token_url=f"{qq_base}/app/getAppAccessToken")
+                app2 = QQBotWebhookApp(bot_cfg, client=qq_client2, spider=FakeSpider(), cloudreve=cr_client)
+                try:
+                    stats2 = app2.recover_pending_tasks()
+                    self.assertEqual(stats2["completed"], 1)
+                    self.assertEqual(stats2["cleaned"], 1)
+                    self.assertEqual(len(mock_qq.sent_messages), 2)
+                    _, msg_rec_done = mock_qq.sent_messages[-1]
+                    self.assertNotIn("msg_id", msg_rec_done)  # 超出 60 分鐘自動主動推送
+                    self.assertIn("重啟後自動恢復檢測", msg_rec_done["content"])
+                    self.assertIn("https://pan.example.com/s/g2guA", msg_rec_done["content"])
+                    self.assertEqual(PendingTaskStore(pending_path).list_all(), [])
+                finally:
+                    app2.shutdown()
+        finally:
+            mock_cr.close()
             mock_qq.close()
 
 

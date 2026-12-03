@@ -34,8 +34,11 @@
     "state_file": "data/last_notified_commit.json"
   },
   "download_history_file": "data/download_history.json",
+  "pending_tasks_file": "data/pending_tasks.json",
   "keyboard": {
     "enabled": true,
+    "interaction_mode": "command",
+    "replace_previous": true,
     "markdown_template_id": "",
     "markdown_template_param": "content",
     "keyboard_template_id": "",
