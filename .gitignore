@@ -1,0 +1,11 @@
+config.json
+__pycache__/
+*.py[cod]
+.env
+*.pem
+*.key
+*.log
+.venv/
+venv/
+.vscode/
+.idea/

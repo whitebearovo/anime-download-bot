@@ -1,0 +1,30 @@
+{
+  "app_id": "在此填入你的QQ機器人AppID",
+  "app_secret": "在此填入你的QQ機器人AppSecret",
+  "mode": "websocket",
+  "intents": 1107296256,
+  "shard": [0, 1],
+  "host": "127.0.0.1",
+  "port": 8080,
+  "webhook_path": "/webhook",
+  "proxy": null,
+  "mikan_base_url": "https://mikanani.me",
+  "page_size": 5,
+  "workers": 8,
+  "ssl_cert": null,
+  "ssl_key": null,
+  "cloudreve": {
+    "enabled": true,
+    "base_url": "https://pan.example.com",
+    "email": "user@example.com",
+    "password": "your-password",
+    "dst_uri": "cloudreve://my/anime",
+    "share_is_private": false,
+    "share_password": "",
+    "share_expire": 0,
+    "share_downloads": 0,
+    "share_view": true,
+    "poll_interval": 10,
+    "watch_timeout": 3300
+  }
+}
