@@ -213,6 +213,110 @@ class MikanSpider:
         return groups
 
 
+    def search_episode(self, keyword: str, episode: int,
+                       include_batch: bool = True) -> SearchResult:
+        """按番劇關鍵字 + 集數搜索（自動合併「番名」與「番名 0N」查詢，確保能找到較早集數）。"""
+        res = self.search(keyword)
+        bangumis = list(res.bangumis)
+        merged: list[Torrent] = list(res.torrents)
+        seen: set[str] = {(t.info_hash or t.title) for t in merged}
+
+        exact_hits = [t for t in merged if match_episode(t.title, episode) == 2]
+        if len(exact_hits) < 5:
+            ep_query = f"{keyword} {episode:02d}" if episode < 100 else f"{keyword} {episode}"
+            try:
+                res2 = self.search(ep_query)
+                if not bangumis:
+                    bangumis = list(res2.bangumis)
+                for t in res2.torrents:
+                    key = t.info_hash or t.title
+                    if key not in seen:
+                        seen.add(key)
+                        merged.append(t)
+            except Exception:
+                pass
+
+        filtered = filter_by_episode(merged, episode, include_batch=include_batch)
+        return SearchResult(keyword, bangumis, filtered)
+
+
+_EP_NOISE_PATTERNS = [
+    re.compile(r"0?\d{1,2}\s*月新番", re.IGNORECASE),
+    re.compile(r"(?:19|20)\d{2}[/-]\d{1,2}[/-]\d{1,2}"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:2160|1440|1080|720|576|480)[pi](?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z])[xh]\.?26[45](?!\d)", re.IGNORECASE),
+    re.compile(r"(?<!\d)(?:8|10|12)\s*-?\s*bit(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<!\d)(?:2\.0|5\.1|7\.1)(?!\d)"),
+    re.compile(r"(?<!\d)(?:24|30|60)\s*fps(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z])(?:SP|OVA|OAD)x\d+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z])(?:hevc|avc|av1|aac|flac|opus|mp4|mkv|ass)(?!\w)", re.IGNORECASE),
+]
+_EP_SEASON_EP_RE = re.compile(r"(?<![A-Za-z])S\d{1,2}(?=E\d)", re.IGNORECASE)
+_EP_SEASON_ONLY_RE = re.compile(r"(?<![A-Za-z])S0*\d{1,2}(?![A-Za-z0-9])", re.IGNORECASE)
+_EP_RANGE_RE = re.compile(
+    r"(?:^|[\[\(【（\s|第])0*(\d{1,4})\s*(?:-|~|～|至|到)\s*0*(\d{1,4})(?:[集话話回期]|(?:v\d)|\+|[\]\)】）\s|]|$)",
+    re.IGNORECASE,
+)
+_EP_SINGLE_PATTERNS = [
+    re.compile(r"第\s*0*(\d{1,4})\s*[集话話回期]"),
+    re.compile(r"(?<![A-Za-z0-9])(?:EP?|#)\.?0*(\d{1,4})(?:v\d)?(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<!\d)0*(\d{1,4})\s*[集话話](?!\d)"),
+    re.compile(r"[\[\(【（]\s*0*(\d{1,4})(?:v\d|END|FIN|完)?\s*[\]\)】）]", re.IGNORECASE),
+    re.compile(r"(?:^|[\s\-_|/])0*(\d{1,4})(?:v\d)?(?=\s*(?:[\[\(【（]|$|END|FIN))", re.IGNORECASE),
+]
+
+
+def match_episode(title: str, episode: int) -> int:
+    """
+    判斷資源標題是否匹配指定集數：
+      2 = 精確單集匹配（如 [05]、- 05 、EP05、S01E05、第5集、[05v2]）
+      1 = 區間合集包含該集（如 [01-12]、[01-28]）
+      0 = 不匹配
+    """
+    if episode < 0:
+        return 0
+    cleaned = title or ""
+    cleaned = _EP_SEASON_EP_RE.sub(" ", cleaned)
+    cleaned = _EP_SEASON_ONLY_RE.sub(" ", cleaned)
+    for pat in _EP_NOISE_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+
+    range_hit = False
+
+    def _mask_range(m: re.Match) -> str:
+        nonlocal range_hit
+        start, end = int(m.group(1)), int(m.group(2))
+        if start < end <= 2000:
+            if start <= episode <= end:
+                range_hit = True
+            return " "
+        return m.group(0)
+
+    no_range = _EP_RANGE_RE.sub(_mask_range, cleaned)
+
+    for pat in _EP_SINGLE_PATTERNS:
+        for m in pat.finditer(no_range):
+            if int(m.group(1)) == episode:
+                return 2
+
+    return 1 if range_hit else 0
+
+
+def filter_by_episode(items: list[Torrent], episode: int,
+                      include_batch: bool = True) -> list[Torrent]:
+    """按集數過濾並排序：精確單集結果優先排前，包含該集的合集排後。"""
+    exact: list[Torrent] = []
+    batch: list[Torrent] = []
+    for t in items:
+        score = match_episode(t.title, episode)
+        if score == 2:
+            exact.append(t)
+        elif score == 1 and include_batch:
+            batch.append(t)
+    return exact + batch
+
+
 def filter_torrents(items: list[Torrent], include: list[str],
                     exclude: list[str]) -> list[Torrent]:
     def ok(t: Torrent) -> bool:
@@ -227,6 +331,8 @@ def main() -> None:
     p.add_argument("keyword", nargs="?", help="搜索關鍵字")
     p.add_argument("--bangumi", type=int, help="番劇 ID（/Home/Bangumi/<ID>）")
     p.add_argument("--subgroup", type=int, help="字幕組 ID，配合 --bangumi")
+    p.add_argument("--ep", "--episode", type=int, dest="episode",
+                   help="按指定集數過濾（如 --ep 5）")
     p.add_argument("--list-subgroups", action="store_true",
                    help="列出 --bangumi 下的字幕組")
     p.add_argument("--include", action="append", default=[],
@@ -251,8 +357,13 @@ def main() -> None:
                 print(f"{g['id']:>6}  {g['name']}")
             return
         torrents = spider.bangumi_torrents(args.bangumi, args.subgroup)
+        if args.episode is not None:
+            torrents = filter_by_episode(torrents, args.episode)
     elif args.keyword:
-        res = spider.search(args.keyword)
+        if args.episode is not None:
+            res = spider.search_episode(args.keyword, args.episode)
+        else:
+            res = spider.search(args.keyword)
         bangumis, torrents = res.bangumis, res.torrents
     else:
         p.error("請提供搜索關鍵字或 --bangumi")

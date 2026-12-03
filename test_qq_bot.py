@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, normalize_cloudreve_uri
-from mikan_spider import Bangumi, SearchResult, Torrent
+from mikan_spider import Bangumi, SearchResult, Torrent, filter_by_episode, match_episode
 from qq_bot import (
     AnimeBotHandler,
     BotConfig,
@@ -60,6 +60,10 @@ class FakeSpider:
             bangumis=[Bangumi(id=3821, title=f"{keyword} 第二季", url="https://mikanani.me/Home/Bangumi/3821")],
             torrents=torrents,
         )
+
+    def search_episode(self, keyword: str, episode: int, include_batch: bool = True) -> SearchResult:
+        res = self.search(keyword)
+        return SearchResult(keyword, res.bangumis, filter_by_episode(res.torrents, episode, include_batch=include_batch))
 
     def bangumi_subgroups(self, bangumi_id: int) -> list[dict]:
         return [{"id": 233, "name": "喵萌奶茶屋"}, {"id": 223, "name": "LoliHouse"}]
@@ -764,6 +768,41 @@ class TaskQuotaTest(unittest.TestCase):
         self.assertIn("番劇搜索指令詳解", handler.handle_command("s", "帮助 搜索", ctx=u_ctx))
         self.assertIn("網盤離線下載指令詳解", handler.handle_command("s", "菜单 下载", ctx=u_ctx))
         self.assertIn("管理員專屬指令詳解", handler.handle_command("s", "help admin", ctx=a_ctx))
+
+    def test_08_episode_matching_and_search_commands(self) -> None:
+        # 1. 精确单集匹配 vs 区间合集匹配 vs 干扰数字排除
+        self.assertEqual(match_episode("【喵萌奶茶屋】★01月新番★[葬送的芙莉莲][05][1080p][简日双语]", 5), 2)
+        self.assertEqual(match_episode("【喵萌奶茶屋】★01月新番★[葬送的芙莉莲][05][1080p][简日双语]", 1), 0)
+        self.assertEqual(match_episode("[LoliHouse] Sousou no Frieren - 05v2 [WebRip 1080p HEVC-10bit AAC]", 5), 2)
+        self.assertEqual(match_episode("[LoliHouse] Sousou no Frieren - 05v2 [WebRip 1080p HEVC-10bit AAC]", 10), 0)
+        self.assertEqual(match_episode("葬送的芙莉莲 S02E03 1080p OPUS 2.0", 3), 2)
+        self.assertEqual(match_episode("葬送的芙莉莲 S02E03 1080p OPUS 2.0", 2), 0)
+        self.assertEqual(match_episode("[7³ACG] 葬送的芙莉莲 S01 | 01-28+SPx11 [BDrip 1080p x265 OPUS 2.0]", 5), 1)
+        self.assertEqual(match_episode("[7³ACG] 葬送的芙莉莲 S01 | 01-28+SPx11 [BDrip 1080p x265 OPUS 2.0]", 2), 1)
+        self.assertEqual(match_episode("[7³ACG] 葬送的芙莉莲 S01 | 01-28+SPx11 [BDrip 1080p x265 OPUS 2.0]", 1080), 0)
+
+        # 2. 机器人指令：番名+集数、无空格紧贴、ep格式、搜索后单独发集数切换、番剧ID+集数
+        handler = AnimeBotHandler(FakeSpider(), page_size=5)
+        r1 = handler.handle_command("ep_sess", "葬送的芙莉莲 第5集")
+        self.assertIn("葬送的芙莉莲 第5集", r1)
+        # 单集 [05] 应排在 [01-12 合集] 前面
+        self.assertLess(r1.index("[05]"), r1.index("合集"))
+
+        r2 = handler.handle_command("ep_sess", "葬送的芙莉莲第4集 -合集")
+        self.assertIn("葬送的芙莉莲 第4集", r2)
+        self.assertIn("共 1 條", r2)
+        self.assertIn("[04]", r2)
+        self.assertNotIn("LoliHouse", r2)
+
+        # 基于当前会话直接发「ep3」切换集数
+        r3 = handler.handle_command("ep_sess", "ep3 -合集")
+        self.assertIn("葬送的芙莉莲 第3集", r3)
+        self.assertIn("[03]", r3)
+
+        # 番剧 ID + 集数
+        r4 = handler.handle_command("ep_sess", "番剧 3821 第1集")
+        self.assertIn("番劇#3821 第1集", r4)
+        self.assertIn("[01]", r4)
 
 
 if __name__ == "__main__":

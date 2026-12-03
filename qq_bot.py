@@ -34,7 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, format_size, normalize_cloudreve_uri
-from mikan_spider import Bangumi, MikanSpider, Torrent, filter_torrents
+from mikan_spider import Bangumi, MikanSpider, Torrent, filter_by_episode, filter_torrents
 
 LOG = logging.getLogger("qq_bot")
 
@@ -824,6 +824,9 @@ class SearchSession:
     bangumis: list[Bangumi] = field(default_factory=list)
     torrents: list[Torrent] = field(default_factory=list)
     page: int = 1
+    base_keyword: str = ""
+    bangumi_id: int | None = None
+    subgroup_id: int | None = None
 
 
 HELP_SEARCH_TEXT = (
@@ -832,13 +835,16 @@ HELP_SEARCH_TEXT = (
     "   • @機器人 葬送的芙莉蓮\n"
     "   • @機器人 搜 葬送的芙莉蓮 +1080 +简 -合集\n"
     "   （+詞 表示必須包含，-詞 表示排除）\n"
-    "2. 翻頁瀏覽（結果緩存 30 分鐘）：\n"
+    "2. 按集數精準搜索（自動優先顯示單集，其次合集）：\n"
+    "   • @機器人 葬送的芙莉蓮 第5集  或  @機器人 葬送的芙莉蓮 ep05\n"
+    "   • 搜索番劇後直接發送「@機器人 第5集」或「@機器人 ep5」快速篩選該集\n"
+    "3. 翻頁瀏覽（結果緩存 30 分鐘）：\n"
     "   • @機器人 下一頁 / 上一頁 / p2\n"
-    "3. 查看單條完整詳情與磁力：\n"
+    "4. 查看單條完整詳情與磁力：\n"
     "   • @機器人 #1  或  @機器人 磁力 1 2\n"
-    "4. 按番劇 ID 與字幕組精準抓取：\n"
+    "5. 按番劇 ID 與字幕組精準抓取：\n"
     "   • @機器人 字幕組 3821（列出字幕組 ID）\n"
-    "   • @機器人 番劇 3821 233 +1080（抓指定字幕組資源）"
+    "   • @機器人 番劇 3821 233 第5集 +1080"
 )
 
 HELP_DOWNLOAD_TEXT = (
@@ -904,6 +910,32 @@ class AnimeBotHandler:
         text = MENTION_TAG_RE.sub("", raw or "").strip()
         # 去除常見指令前綴斜槓的空白，如 " /搜 xxx" -> "/搜 xxx"
         return text
+
+    _EP_TOKEN_RE = re.compile(
+        r"^(?:第\s*0*(\d{1,4})\s*[集话話回期]|0*(\d{1,4})\s*[集话話]|ep?\.?\s*0*(\d{1,4}))$",
+        re.IGNORECASE,
+    )
+    _EP_SUFFIX_RE = re.compile(r"^(.*?)\s*第\s*0*(\d{1,4})\s*[集话話回期]$")
+
+    @classmethod
+    def extract_episode_from_tokens(cls, tokens: list[str]) -> tuple[list[str], int | None]:
+        """從詞條列表中提取集數標記（如 第5集、ep05、e5、5集、番名第5集）。"""
+        remaining: list[str] = []
+        episode: int | None = None
+        for tok in tokens:
+            if episode is None:
+                m = cls._EP_TOKEN_RE.fullmatch(tok)
+                if m:
+                    num = next(g for g in m.groups() if g is not None)
+                    episode = int(num)
+                    continue
+                ms = cls._EP_SUFFIX_RE.fullmatch(tok)
+                if ms and ms.group(1).strip():
+                    remaining.append(ms.group(1).strip())
+                    episode = int(ms.group(2))
+                    continue
+            remaining.append(tok)
+        return remaining, episode
 
     @staticmethod
     def split_filters(tokens: list[str]) -> tuple[list[str], list[str], list[str]]:
@@ -1404,10 +1436,11 @@ class AnimeBotHandler:
 
         sections.append(
             "\n🔍 番劇搜索\n"
-            "  • <番名> 或 搜 <關鍵詞> [+包含] [-排除]\n"
+            "  • <番名> [第N集/epN] [+包含] [-排除]\n"
+            "  • 第N集 / epN — 在上次搜索的番劇中篩選指定集數\n"
             "  • 下一頁 / 上一頁 / p2 — 翻頁瀏覽\n"
             "  • #序號 — 查看詳情與磁力\n"
-            "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID]"
+            "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID] [第N集]"
         )
 
         if self.cloudreve is not None or self.quota is not None:
@@ -1531,6 +1564,37 @@ class AnimeBotHandler:
                 return "請指定有效序號，例如：#1"
             return self.format_item_detail(sess, nums)
 
+        # 2.5) 單獨發送集數（如「第5集」「ep5」「e05」）：在當前用戶上次搜索的番劇中篩選指定集數
+        ep_only_tokens, ep_only_inc, ep_only_exc = self.split_filters(text.split())
+        ep_rem, ep_only = self.extract_episode_from_tokens(ep_only_tokens)
+        if ep_only is not None and not ep_rem:
+            prev: SearchSession | None = self.sessions.get(session_key)
+            if not prev or (not prev.base_keyword and prev.bangumi_id is None):
+                return f"暫無最近的番劇搜索記錄，請直接發送「番劇名 第{ep_only}集」進行搜索。"
+            try:
+                if prev.bangumi_id is not None:
+                    torrents = filter_by_episode(
+                        self.spider.bangumi_torrents(prev.bangumi_id, prev.subgroup_id),
+                        ep_only,
+                    )
+                    bangumis = prev.bangumis
+                    label = f"番劇#{prev.bangumi_id}" + (f" 字幕組#{prev.subgroup_id}" if prev.subgroup_id else "") + f" 第{ep_only}集"
+                else:
+                    res = self.spider.search_episode(prev.base_keyword, ep_only)
+                    bangumis, torrents = res.bangumis, res.torrents
+                    label = f"{prev.base_keyword} 第{ep_only}集"
+            except Exception as err:
+                return f"搜索第 {ep_only} 集失敗：{err}"
+            torrents = filter_torrents(torrents, ep_only_inc, ep_only_exc)
+            if ep_only_inc or ep_only_exc:
+                label += f" ({' '.join(['+' + x for x in ep_only_inc] + ['-' + x for x in ep_only_exc])})"
+            sess = SearchSession(
+                label=label, bangumis=bangumis, torrents=torrents, page=1,
+                base_keyword=prev.base_keyword, bangumi_id=prev.bangumi_id, subgroup_id=prev.subgroup_id,
+            )
+            self.sessions.set(session_key, sess)
+            return self.format_page(sess, 1)
+
         # 3) 列出番劇下的字幕組：字幕組 3821
         m_sg = re.fullmatch(r"/?(?:字幕組|字幕组|subgroups?|sg)\s+(\d+)", text, re.IGNORECASE)
         if m_sg:
@@ -1547,7 +1611,7 @@ class AnimeBotHandler:
             lines.append(f"\n💡 發送「番劇 {bgm_id} <字幕組ID>」即可獲取該字幕組資源。")
             return "\n".join(lines)
 
-        # 4) 按番劇 ID (+可選字幕組 ID +可選過濾詞) 抓取：番劇 3821 [233] [+1080]
+        # 4) 按番劇 ID (+可選字幕組 ID +可選集數 +可選過濾詞) 抓取：番劇 3821 [233] [第5集] [+1080]
         m_bgm = re.match(r"^/?(?:番劇|番剧|bangumi|bgm)\s+(\d+)(?:\s+(.*))?$", text, re.IGNORECASE)
         if m_bgm:
             bgm_id = int(m_bgm.group(1))
@@ -1556,38 +1620,53 @@ class AnimeBotHandler:
             subgroup_id: int | None = None
             if rest_tokens and rest_tokens[0].isdigit():
                 subgroup_id = int(rest_tokens.pop(0))
-            _, inc, exc = self.split_filters(rest_tokens)
+            other_tokens, inc, exc = self.split_filters(rest_tokens)
+            _, ep_num = self.extract_episode_from_tokens(other_tokens)
             try:
                 torrents = self.spider.bangumi_torrents(bgm_id, subgroup_id)
             except Exception as err:
                 return f"獲取番劇 [{bgm_id}] 資源失敗：{err}"
+            if ep_num is not None:
+                torrents = filter_by_episode(torrents, ep_num)
             torrents = filter_torrents(torrents, inc, exc)
             label = f"番劇#{bgm_id}" + (f" 字幕組#{subgroup_id}" if subgroup_id else "")
+            if ep_num is not None:
+                label += f" 第{ep_num}集"
             if inc or exc:
                 label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
-            sess = SearchSession(label=label, torrents=torrents, page=1)
+            sess = SearchSession(
+                label=label, torrents=torrents, page=1,
+                bangumi_id=bgm_id, subgroup_id=subgroup_id,
+            )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
 
-        # 5) 關鍵字搜索：支持「搜 xxx」「/search xxx」或直接發送番劇名稱
+        # 5) 關鍵字搜索：支持「搜 xxx [第5集/ep5]」或直接發送「番劇名 [第5集/ep5]」
         m_search = re.match(r"^/?(?:搜索?|search|s|find|番)\s+(.+)$", text, re.IGNORECASE)
         query_raw = m_search.group(1).strip() if m_search else text
         kw_tokens, inc, exc = self.split_filters(query_raw.split())
+        kw_tokens, ep_num = self.extract_episode_from_tokens(kw_tokens)
         keyword = " ".join(kw_tokens).strip()
         if not keyword:
-            return "請輸入要搜索的番劇關鍵字，例如：葬送的芙莉蓮"
+            return "請輸入要搜索的番劇關鍵字，例如：葬送的芙莉蓮 第5集"
 
         try:
-            res = self.spider.search(keyword)
+            if ep_num is not None:
+                res = self.spider.search_episode(keyword, ep_num)
+            else:
+                res = self.spider.search(keyword)
         except Exception as err:
-            LOG.exception("爬取 mikanani 失敗: keyword=%s", keyword)
+            LOG.exception("爬取 mikanani 失敗: keyword=%s ep=%s", keyword, ep_num)
             return f"搜索「{keyword}」時訪問蜜柑計劃失敗：{err}"
 
         torrents = filter_torrents(res.torrents, inc, exc)
-        label = keyword
+        label = keyword + (f" 第{ep_num}集" if ep_num is not None else "")
         if inc or exc:
             label += f" ({' '.join(['+' + x for x in inc] + ['-' + x for x in exc])})"
-        sess = SearchSession(label=label, bangumis=res.bangumis, torrents=torrents, page=1)
+        sess = SearchSession(
+            label=label, bangumis=res.bangumis, torrents=torrents, page=1,
+            base_keyword=keyword,
+        )
         self.sessions.set(session_key, sess)
         return self.format_page(sess, 1)
 
