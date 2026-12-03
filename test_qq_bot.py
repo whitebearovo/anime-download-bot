@@ -1003,6 +1003,138 @@ class DownloadHistoryTest(unittest.TestCase):
             r_hist_b = handler.handle_command("s_b", "已下载", ctx=ctx_b)
             self.assertIn("暫無已下載的番劇記錄", r_hist_b)
 
+    def test_12_download_progress_display_and_task_detail(self) -> None:
+        class _ProgressStubCloudreve:
+            def __init__(self) -> None:
+                self.config = CloudreveConfig(enabled=True, base_url="https://pan.example.com", dst_uri="cloudreve://my/anime")
+                self.active: list[dict] = []
+                self.done: list[dict] = []
+                self.progress_map: dict[str, dict] = {}
+
+            def list_tasks(self, category: str = "downloading", page_size: int = 20) -> list[dict]:
+                return list(self.active) if category == "downloading" else list(self.done)
+
+            def get_task(self, task_id: str) -> dict | None:
+                for t in self.active + self.done:
+                    if t.get("id") == task_id:
+                        return t
+                return None
+
+            def get_task_progress(self, task_id: str) -> dict:
+                return dict(self.progress_map.get(task_id) or {})
+
+        stub = _ProgressStubCloudreve()
+        # 刻意以亂序放入 4 種進行中狀態：排隊、暫停、轉存、下載中
+        stub.active = [
+            {
+                "id": "q_1",
+                "status": "queued",
+                "summary": {"phase": "", "props": {"dst": "cloudreve://my/anime", "src_str": "magnet:?xt=urn:btih:" + "9" * 40, "download": {}}},
+            },
+            {
+                "id": "sus_1",
+                "status": "suspending",
+                "summary": {"phase": "monitor", "props": {"dst": "cloudreve://my/anime", "download": {"name": "暫停番劇.mkv", "total": 100 * 1024 * 1024, "downloaded": 10 * 1024 * 1024, "download_speed": 0}}},
+            },
+            {
+                "id": "tr_1",
+                "status": "processing",
+                "summary": {"phase": "transfer", "props": {"dst": "cloudreve://my/anime", "download": {"name": "轉存番劇 [02].mkv", "total": 500 * 1024 * 1024, "downloaded": 500 * 1024 * 1024, "download_speed": 0}}},
+            },
+            {
+                "id": "dl_1",
+                "status": "processing",
+                "summary": {
+                    "phase": "monitor",
+                    "props": {
+                        "dst": "cloudreve://my/anime",
+                        "download": {
+                            "name": "[喵萌奶茶屋] 葬送的芙莉蓮 [01-02]",
+                            "total": 1000 * 1024 * 1024,
+                            "downloaded": 500 * 1024 * 1024,
+                            "download_speed": 10 * 1024 * 1024,
+                            "files": [
+                                {"name": "01.mkv", "size": 500 * 1024 * 1024, "progress": 1.0, "selected": True},
+                                {"name": "02.mkv", "size": 500 * 1024 * 1024, "progress": 0.0, "selected": True},
+                            ],
+                        },
+                    },
+                },
+            },
+        ]
+        stub.done = [
+            {
+                "id": "done_1",
+                "status": "completed",
+                "summary": {"phase": "", "props": {"dst": "cloudreve://my/anime", "download": {"name": "已完成番劇.mkv", "total": 600 * 1024 * 1024, "downloaded": 600 * 1024 * 1024}}},
+            },
+            {
+                "id": "err_1",
+                "status": "error",
+                "error": "tracker timeout",
+                "summary": {"phase": "", "props": {"dst": "cloudreve://my/anime", "download": {"name": "失敗番劇.mkv"}}},
+            },
+        ]
+        stub.progress_map["tr_1"] = {"upload": {"current": 60, "total": 100}}
+
+        quota = TaskQuotaManager(TaskLimitsConfig(max_concurrent_per_group=3, submit_interval_seconds=0, limits_file=""))
+        ok, _, lease = quota.acquire_slot("GRP_PROGRESS")
+        self.assertTrue(ok and lease is not None)
+        assert lease is not None
+        quota.commit_slot("GRP_PROGRESS", lease[0], "dl_1")
+
+        handler = AnimeBotHandler(FakeSpider(), cloudreve=stub, quota=quota)  # type: ignore[arg-type]
+        # 驗證提交時緩存的友好名稱可覆蓋排隊中的原始 magnet 串
+        handler._task_titles.set("q_1", "[LoliHouse] 排隊中的新番 [03]")
+
+        ctx = CommandContext(user_id="U1", group_id="GRP_PROGRESS")
+        out = handler.handle_command("p_sess", "进度", ctx=ctx)
+
+        # 1. 總覽與狀態分組統計
+        self.assertIn("離線下載進度總覽", out)
+        self.assertIn("剩餘未完成：4 個", out)
+        self.assertIn("下載中 1", out)
+        self.assertIn("轉存中 1", out)
+        self.assertIn("排隊/解析 1", out)
+        self.assertIn("暫停 1", out)
+        self.assertIn("總速度 10.0MB/s", out)
+        self.assertIn("本群配額：進行中 1/3（還可提交 2 個）", out)
+
+        # 2. 優先順序與各狀態展示細節
+        self.assertLess(out.index("ID: dl_1"), out.index("ID: tr_1"))
+        self.assertLess(out.index("ID: tr_1"), out.index("ID: q_1"))
+        self.assertLess(out.index("ID: q_1"), out.index("ID: sus_1"))
+        self.assertIn("[本群] ｜ ID: dl_1", out)
+        self.assertIn("[█████░░░░░] 50.0%", out)
+        self.assertIn("剩餘 500.0MB", out)
+        self.assertIn("預計剩餘 50秒", out)
+        self.assertIn("文件 1/2", out)
+        self.assertIn("正在寫入網盤（轉存 60.0%）", out)
+        self.assertIn("[LoliHouse] 排隊中的新番 [03]", out)
+        self.assertNotIn("magnet:?xt=urn:btih:9999", out)
+        self.assertIn("✅ [done_1]", out)
+        self.assertIn("❌ [err_1]", out)
+        self.assertIn("tracker timeout", out)
+
+        # 3. 單任務詳情查詢「進度 dl_1」與「任務 done_1」
+        detail_dl = handler.handle_command("p_sess", "进度 dl_1", ctx=ctx)
+        self.assertIn("任務進度詳情 [dl_1]", detail_dl)
+        self.assertIn("[█████░░░░░] 50.0%", detail_dl)
+        self.assertIn("文件進度 (1/2)", detail_dl)
+        self.assertIn("01.mkv", detail_dl)
+        self.assertIn("取消 dl_1", detail_dl)
+
+        detail_done = handler.handle_command("p_sess", "任务 done_1", ctx=ctx)
+        self.assertIn("任務進度詳情 [done_1]", detail_done)
+        self.assertIn("已完成", detail_done)
+        self.assertIn("分享 done_1", detail_done)
+
+        # 4. 空閒隊列顯示
+        stub.active = []
+        idle_out = handler.handle_command("p_sess", "任务", ctx=ctx)
+        self.assertIn("當前無剩餘未完成任務", idle_out)
+        self.assertIn("本群配額：進行中 0/3（還可提交 3 個）", idle_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

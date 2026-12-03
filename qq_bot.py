@@ -932,6 +932,26 @@ class TaskQuotaManager:
                     if not tids:
                         self._active.pop(scope, None)
 
+    def get_scope_task_ids(self, scope_id: str) -> set[str]:
+        key = self._norm(scope_id)
+        if not key:
+            return set()
+        with self._lock:
+            return {tid for tid in (self._active.get(key) or ()) if not tid.startswith("__pending__")}
+
+    def get_scope_status(self, scope_id: str) -> tuple[int, int, int]:
+        """返回指定作用域的 (當前進行中任務數, 並發上限, 冷卻剩餘秒數)。"""
+        key = self._norm(scope_id)
+        now = time.monotonic()
+        with self._lock:
+            ov = self.overrides.get(key) if key else None
+            mc = ov.get("max_concurrent", self.default_max_concurrent) if ov else self.default_max_concurrent
+            iv = ov.get("interval_seconds", self.default_interval) if ov else self.default_interval
+            active_cnt = len(self._active.get(key) or ()) if key else 0
+            last_ts = self._last_submit.get(key) if key else None
+            cd = max(0, int(iv - (now - last_ts) + 0.999)) if (iv > 0 and last_ts is not None and (now - last_ts) < iv) else 0
+            return active_cnt, mc, cd
+
     def summary(self, scope_id: str = "") -> str:
         key = self._norm(scope_id)
         now = time.monotonic()
@@ -1280,8 +1300,9 @@ HELP_DOWNLOAD_TEXT = (
     "   • @機器人 下載 magnet:?xt=urn:btih:...\n"
     "2. 查看／搜索本群已下載番劇與分享鏈接：\n"
     "   • @機器人 已下載  或  @機器人 已下載 芙莉蓮 [第5集] [簡體]\n"
-    "3. 查詢進行中任務與進度：\n"
-    "   • @機器人 任務  或  @機器人 進度\n"
+    "3. 查詢剩餘任務與實時進度：\n"
+    "   • @機器人 進度  或  @機器人 任務（顯示剩餘任務總覽、進度條、速度與預計耗時）\n"
+    "   • @機器人 進度 <任務ID>（查看單個任務的詳細狀態與文件進度）\n"
     "4. 手動生成分享鏈接（適合超時或歷史已完成任務）：\n"
     "   • @機器人 分享 <任務ID>\n"
     "5. 取消進行中的任務：\n"
@@ -1321,6 +1342,7 @@ class AnimeBotHandler:
         self.notifier = notifier
         self.history = history
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
+        self._task_titles = TTLCache(maxsize=512, ttl=86400.0)
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
         self._watching_tasks: set[str] = set()
@@ -1566,28 +1588,180 @@ class AnimeBotHandler:
         t = threading.Thread(target=_watch, name=f"cr-watch-{task_id}", daemon=True)
         t.start()
 
-    def _format_task_line(self, task: dict[str, Any]) -> str:
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        secs = max(0, int(round(seconds)))
+        if secs < 60:
+            return f"{secs}秒"
+        mins, rem_s = divmod(secs, 60)
+        if mins < 60:
+            return f"{mins}分{rem_s:02d}秒" if rem_s else f"{mins}分鐘"
+        hours, rem_m = divmod(mins, 60)
+        return f"{hours}小時{rem_m:02d}分" if rem_m else f"{hours}小時"
+
+    @staticmethod
+    def _render_progress_bar(pct: float, width: int = 10) -> str:
+        clamped = max(0.0, min(100.0, pct))
+        filled = int(round(clamped * width / 100.0))
+        filled = max(0, min(width, filled))
+        return "█" * filled + "░" * (width - filled)
+
+    @staticmethod
+    def _classify_task_state(task: dict[str, Any]) -> tuple[str, str, str]:
+        """將 Cloudreve 任務狀態與階段轉為 (圖標, 中文狀態名, 分組類型)。"""
+        status = str(task.get("status", "")).lower()
+        summary = task.get("summary") or {}
+        phase = str(summary.get("phase") or "").lower()
+        dl = (summary.get("props") or {}).get("download") or {}
+        total = int(dl.get("total") or 0)
+        done = int(dl.get("downloaded") or 0)
+
+        if status == "completed":
+            return "✅", "已完成", "completed"
+        if status == "error":
+            return "❌", "下載失敗", "error"
+        if status == "canceled":
+            return "🚫", "已取消", "canceled"
+        if status == "queued":
+            return "🕒", "排隊等待中", "queued"
+        if status == "suspending":
+            return "⏸️", "暫停／等待重試", "suspending"
+        if status == "processing":
+            if phase in ("transfer", "upload", "seeding", "await_seeding"):
+                return "☁️", "轉存網盤中", "transferring"
+            if total <= 0 and done <= 0:
+                return "🔎", "解析種子元數據", "queued"
+            if total > 0 and done >= total:
+                return "☁️", "下載完成·轉存中", "transferring"
+            return "⬇️", "下載中", "downloading"
+        return "⏳", status or "處理中", "queued"
+
+    def _resolve_task_display_name(self, task: dict[str, Any], max_len: int = 58) -> str:
         tid = str(task.get("id", ""))
-        status = str(task.get("status", ""))
         summary = task.get("summary") or {}
         props = summary.get("props") or {}
         dl = props.get("download") or {}
-        name = str(dl.get("name") or props.get("src_str") or props.get("src") or "未命名任務")
-        if len(name) > 55:
-            name = name[:52] + "..."
+        raw_name = str(dl.get("name") or "").strip()
+        if not raw_name and tid:
+            cached_title = self._task_titles.get(tid)
+            if cached_title:
+                raw_name = str(cached_title).strip()
+        if not raw_name:
+            raw_name = str(props.get("src_str") or props.get("src") or "未命名任務").strip()
+        if max_len > 0 and len(raw_name) > max_len:
+            return raw_name[: max_len - 3] + "..."
+        return raw_name
+
+    @staticmethod
+    def _extract_file_counts(dl: dict[str, Any]) -> tuple[int, int]:
+        files = dl.get("files") or []
+        selected = [f for f in files if isinstance(f, dict) and f.get("selected", True)]
+        if not selected:
+            return 0, 0
+        finished = sum(1 for f in selected if float(f.get("progress") or 0) >= 0.999)
+        return finished, len(selected)
+
+    def _fetch_transfer_progress_hint(self, task_id: str) -> str:
+        """對處於轉存階段的任務嘗試查詢 Cloudreve 實時轉存進度（失敗靜默降級）。"""
+        if not self.cloudreve or not task_id or not hasattr(self.cloudreve, "get_task_progress"):
+            return ""
+        try:
+            prog = self.cloudreve.get_task_progress(task_id)
+        except Exception:
+            return ""
+        if not isinstance(prog, dict) or not prog:
+            return ""
+        # Cloudreve v4 /workflow/progress/{id} 可能返回 {"upload": {"current": ..., "total": ...}, ...}
+        for key in ("upload", "transfer", "upload_count", "imported"):
+            item = prog.get(key)
+            if isinstance(item, dict):
+                cur = int(item.get("current") or 0)
+                tot = int(item.get("total") or 0)
+                if tot > 0:
+                    pct = min(100.0, cur * 100.0 / tot)
+                    if key in ("upload_count", "imported"):
+                        return f"（已轉存 {cur}/{tot} 個文件）"
+                    return f"（轉存 {pct:.1f}%）"
+        return ""
+
+    def _format_active_task_card(self, idx: int, task: dict[str, Any],
+                                 is_current_group: bool = False) -> str:
+        tid = str(task.get("id", ""))
+        icon, label, bucket = self._classify_task_state(task)
+        name = self._resolve_task_display_name(task, max_len=56)
+        summary = task.get("summary") or {}
+        dl = (summary.get("props") or {}).get("download") or {}
         total = int(dl.get("total") or 0)
         done = int(dl.get("downloaded") or 0)
         speed = int(dl.get("download_speed") or 0)
-        if total > 0:
+        done_files, total_files = self._extract_file_counts(dl)
+
+        group_tag = " [本群]" if is_current_group else ""
+        lines = [
+            f"[{idx}] {icon} {label}{group_tag} ｜ ID: {tid}",
+            f"    {name}",
+        ]
+
+        if bucket == "transferring":
+            extra_hint = self._fetch_transfer_progress_hint(tid)
+            size_part = f" · {format_size(total)}" if total > 0 else ""
+            file_part = f" · 共 {total_files} 個文件" if total_files > 1 else ""
+            lines.append(f"    [{self._render_progress_bar(100.0)}] 100.0%{size_part}{file_part}")
+            lines.append(f"    ☁️ 正在寫入網盤{extra_hint}")
+        elif total > 0:
             pct = min(100.0, done * 100.0 / total)
-            extra = f"{pct:.1f}% ({format_size(done)}/{format_size(total)})"
+            remain = max(0, total - done)
+            bar = self._render_progress_bar(pct)
+            lines.append(
+                f"    [{bar}] {pct:.1f}% · {format_size(done)} / {format_size(total)}（剩餘 {format_size(remain)}）"
+            )
+            stat_parts: list[str] = []
             if speed > 0:
-                extra += f" · {format_size(speed)}/s"
+                stat_parts.append(f"⚡ {format_size(speed)}/s")
+                if remain > 0:
+                    stat_parts.append(f"預計剩餘 {self._format_duration(remain / speed)}")
+            elif bucket == "suspending":
+                stat_parts.append("⏸️ 已暫停／等待重試")
+            else:
+                stat_parts.append("⏳ 速度 0 B/s（等待連接節點）")
+            if total_files > 1:
+                stat_parts.append(f"文件 {done_files}/{total_files}")
+            lines.append("    " + " · ".join(stat_parts))
         else:
-            extra = status
-        if status == "error" and task.get("error"):
-            extra += f" · {str(task['error'])[:60]}"
-        return f"  [{tid}] ({status}) {name}\n      {extra}"
+            if bucket == "suspending":
+                lines.append("    ⏸️ 任務暫停或等待重試中...")
+            elif bucket == "queued":
+                lines.append("    ⏳ 等待下載器調度／解析磁力元數據...")
+            else:
+                lines.append("    ⏳ 任務初始化中...")
+
+        if task.get("error"):
+            lines.append(f"    ⚠️ {str(task['error'])[:60]}")
+        return "\n".join(lines)
+
+    def _format_finished_task_line(self, task: dict[str, Any]) -> str:
+        tid = str(task.get("id", ""))
+        icon, label, bucket = self._classify_task_state(task)
+        name = self._resolve_task_display_name(task, max_len=46)
+        dl = ((task.get("summary") or {}).get("props") or {}).get("download") or {}
+        total = int(dl.get("total") or 0)
+        suffix_parts: list[str] = []
+        if total > 0:
+            suffix_parts.append(format_size(total))
+        if bucket == "error":
+            err = str(task.get("error") or "失敗")[:40]
+            suffix_parts.append(err)
+        elif bucket == "canceled":
+            suffix_parts.append("已取消")
+        elif not suffix_parts:
+            suffix_parts.append(label)
+        return f"  {icon} [{tid}] {name} · {' · '.join(suffix_parts)}"
+
+    def _format_task_line(self, task: dict[str, Any]) -> str:
+        _, _, bucket = self._classify_task_state(task)
+        if bucket in ("completed", "error", "canceled"):
+            return self._format_finished_task_line(task)
+        return self._format_active_task_card(1, task)
 
     @staticmethod
     def _quota_scope(ctx: CommandContext) -> str:
@@ -1747,6 +1921,8 @@ class AnimeBotHandler:
             return f"提交離線下載失敗：{exc}"
 
         task_id = str(task.get("id", ""))
+        if task_id and title and not title.lower().startswith(("magnet:", "http://", "https://")):
+            self._task_titles.set(task_id, title)
         if self.quota and lease:
             self.quota.commit_slot(scope, lease[0], task_id)
         dst = normalize_cloudreve_uri(self.cloudreve.config.dst_uri)
@@ -1758,34 +1934,187 @@ class AnimeBotHandler:
             f"✅ 已提交離線下載到 {dst}\n"
             f"任務 ID：{task_id}\n"
             f"資源：{title}\n"
-            f"下載完成後將自動建立分享鏈接並回覆（也可發送「任務」查看實時進度）。"
+            f"下載完成後將自動建立分享鏈接並回覆（發送「進度」或「進度 {task_id}」可查看實時狀態）。"
         )
 
-    def _handle_list_tasks(self) -> str:
+    def _handle_list_tasks(self, ctx: CommandContext | None = None) -> str:
         if not self.cloudreve:
             return "尚未配置 Cloudreve 網盤。"
         try:
-            active = self.cloudreve.list_tasks(category="downloading", page_size=20)
+            active = self.cloudreve.list_tasks(category="downloading", page_size=50)
             done = self.cloudreve.list_tasks(category="downloaded", page_size=10)
         except Exception as exc:
             return f"查詢 Cloudreve 離線任務失敗：{exc}"
 
-        lines: list[str] = []
-        lines.append(f"⬇️ 下載中／排隊中 ({len(active)})：")
+        scope = self._quota_scope(ctx) if ctx else ""
+        group_tids: set[str] = set()
+        if self.quota:
+            self.quota.sync_active_tasks({str(t.get("id", "")) for t in active if t.get("id")})
+            if scope:
+                group_tids = self.quota.get_scope_task_ids(scope)
+
+        # 按狀態優先級排序：下載中 > 轉存中 > 排隊/解析 > 暫停，同狀態下本群任務排前面
+        bucket_order = {"downloading": 0, "transferring": 1, "queued": 2, "suspending": 3}
+        bucket_counts = {"downloading": 0, "transferring": 0, "queued": 0, "suspending": 0}
+        total_speed = 0
+        total_remain_bytes = 0
+        known_size_tasks = 0
+
+        enriched: list[tuple[int, int, dict[str, Any], bool]] = []
+        for t in active:
+            tid = str(t.get("id", ""))
+            _, _, bucket = self._classify_task_state(t)
+            if bucket in bucket_counts:
+                bucket_counts[bucket] += 1
+            dl = ((t.get("summary") or {}).get("props") or {}).get("download") or {}
+            tot = int(dl.get("total") or 0)
+            dn = int(dl.get("downloaded") or 0)
+            spd = int(dl.get("download_speed") or 0)
+            if bucket == "downloading":
+                total_speed += max(0, spd)
+                if tot > 0:
+                    known_size_tasks += 1
+                    total_remain_bytes += max(0, tot - dn)
+            elif bucket in ("queued", "suspending") and tot > 0:
+                known_size_tasks += 1
+                total_remain_bytes += max(0, tot - dn)
+            is_grp = tid in group_tids
+            enriched.append((bucket_order.get(bucket, 9), 0 if is_grp else 1, t, is_grp))
+
+        enriched.sort(key=lambda x: (x[0], x[1]))
+
+        lines: list[str] = ["📊 離線下載進度總覽"]
         if active:
-            for t in active[:8]:
-                lines.append(self._format_task_line(t))
-        else:
-            lines.append("  （無進行中任務）")
+            breakdown: list[str] = []
+            if bucket_counts["downloading"]:
+                breakdown.append(f"⬇️ 下載中 {bucket_counts['downloading']}")
+            if bucket_counts["transferring"]:
+                breakdown.append(f"☁️ 轉存中 {bucket_counts['transferring']}")
+            if bucket_counts["queued"]:
+                breakdown.append(f"🕒 排隊/解析 {bucket_counts['queued']}")
+            if bucket_counts["suspending"]:
+                breakdown.append(f"⏸️ 暫停 {bucket_counts['suspending']}")
+            summary_tail = f"（{' · '.join(breakdown)}）" if breakdown else ""
+            lines.append(f"剩餘未完成：{len(active)} 個{summary_tail}")
 
-        lines.append(f"\n📦 最近已完成／結束 ({min(5, len(done))}/{len(done)})：")
+            agg_parts: list[str] = []
+            if total_speed > 0:
+                agg_parts.append(f"總速度 {format_size(total_speed)}/s")
+            if known_size_tasks > 0 and total_remain_bytes > 0:
+                rem_txt = f"總剩餘 {format_size(total_remain_bytes)}"
+                if total_speed > 0:
+                    rem_txt += f"（約 {self._format_duration(total_remain_bytes / total_speed)}）"
+                agg_parts.append(rem_txt)
+            if agg_parts:
+                lines.append(" ｜ ".join(agg_parts))
+        else:
+            lines.append("✨ 當前無剩餘未完成任務（下載隊列空閒）")
+
+        if self.quota and scope:
+            cur_cnt, max_c, cd_rem = self.quota.get_scope_status(scope)
+            if max_c > 0:
+                avail = max(0, max_c - cur_cnt)
+                q_line = f"本群配額：進行中 {cur_cnt}/{max_c}（還可提交 {avail} 個）"
+            else:
+                q_line = f"本群配額：進行中 {cur_cnt}（並發不限）"
+            if cd_rem > 0:
+                q_line += f" · 提交冷卻剩餘 {cd_rem}秒"
+            lines.append(q_line)
+
+        if enriched:
+            show_limit = 8
+            lines.append(f"\n━━ 剩餘任務狀態 ({len(enriched)}) ━━")
+            for idx, (_, _, task, is_grp) in enumerate(enriched[:show_limit], 1):
+                if idx > 1:
+                    lines.append("")
+                lines.append(self._format_active_task_card(idx, task, is_current_group=is_grp))
+            if len(enriched) > show_limit:
+                lines.append(f"\n…… 另有 {len(enriched) - show_limit} 個剩餘任務排隊／進行中（發送「進度 <任務ID>」查看任意任務詳情）")
+
         if done:
-            for t in done[:5]:
-                lines.append(self._format_task_line(t))
-        else:
-            lines.append("  （無歷史記錄）")
+            show_done = min(5, len(done))
+            lines.append(f"\n━━ 最近已完成／結束 ({show_done}/{len(done)}) ━━")
+            for t in done[:show_done]:
+                lines.append(self._format_finished_task_line(t))
+        elif not enriched:
+            lines.append("\n（暫無歷史離線任務記錄）")
 
-        lines.append("\n💡 發送「分享 <任務ID>」可生成分享鏈接，發送「取消 <任務ID>」可取消進行中任務。")
+        lines.append("\n💡 「進度 <任務ID>」看詳情 ｜ 「分享 <任務ID>」建分享 ｜ 「取消 <任務ID>」取消任務")
+        return "\n".join(lines)
+
+    def _handle_task_detail(self, task_id: str, ctx: CommandContext) -> str:
+        if not self.cloudreve:
+            return "尚未配置 Cloudreve 網盤。"
+        try:
+            task = self.cloudreve.get_task(task_id)
+        except Exception as exc:
+            return f"查詢任務 [{task_id}] 失敗：{exc}"
+        if not task:
+            return f"未找到任務 ID：{task_id}（請發送「進度」查看當前任務列表）。"
+
+        icon, label, bucket = self._classify_task_state(task)
+        name = self._resolve_task_display_name(task, max_len=120)
+        summary = task.get("summary") or {}
+        phase = str(summary.get("phase") or "")
+        props = summary.get("props") or {}
+        dst = str(props.get("dst") or self.cloudreve.config.dst_uri)
+        dl = props.get("download") or {}
+        total = int(dl.get("total") or 0)
+        done = int(dl.get("downloaded") or 0)
+        speed = int(dl.get("download_speed") or 0)
+
+        phase_txt = f"（階段：{phase}）" if phase else ""
+        lines = [
+            f"📋 任務進度詳情 [{task_id}]",
+            f"狀態：{icon} {label}{phase_txt}",
+            f"名稱：{name}",
+        ]
+        if bucket == "transferring":
+            extra_hint = self._fetch_transfer_progress_hint(task_id)
+            lines.append(f"進度：[{self._render_progress_bar(100.0)}] 100.0% · 正在寫入網盤{extra_hint}")
+            if total > 0:
+                lines.append(f"大小：{format_size(total)}")
+        elif total > 0:
+            pct = 100.0 if bucket == "completed" else min(100.0, done * 100.0 / total)
+            remain = 0 if bucket == "completed" else max(0, total - done)
+            lines.append(f"進度：[{self._render_progress_bar(pct)}] {pct:.1f}%")
+            if bucket == "completed":
+                lines.append(f"大小：{format_size(total)}")
+            else:
+                lines.append(f"大小：已下 {format_size(done)} / 總計 {format_size(total)}（剩餘 {format_size(remain)}）")
+                if speed > 0:
+                    eta_str = self._format_duration(remain / speed) if remain > 0 else "即將完成"
+                    lines.append(f"速度：⚡ {format_size(speed)}/s ｜ 預計剩餘：{eta_str}")
+                elif bucket not in ("error", "canceled"):
+                    lines.append("速度：0 B/s（等待連接節點或排隊調度）")
+        elif bucket not in ("completed", "error", "canceled"):
+            lines.append("進度：等待解析種子元數據／分配下載節點...")
+
+        if dst:
+            lines.append(f"目標：{normalize_cloudreve_uri(dst)}")
+        if task.get("error"):
+            lines.append(f"錯誤：{str(task['error'])[:120]}")
+
+        files = [f for f in (dl.get("files") or []) if isinstance(f, dict) and f.get("selected", True)]
+        if files:
+            done_cnt = sum(1 for f in files if float(f.get("progress") or 0) >= 0.999)
+            lines.append(f"文件進度 ({done_cnt}/{len(files)})：")
+            for f in files[:8]:
+                fname = str(f.get("name") or "未命名文件")
+                if len(fname) > 48:
+                    fname = "..." + fname[-45:]
+                fpct = min(100.0, max(0.0, float(f.get("progress") or 0) * 100.0))
+                fsize = format_size(int(f.get("size") or 0)) if f.get("size") else ""
+                ficon = "✅" if fpct >= 99.9 else "⬇️"
+                meta = f"{fpct:.1f}% · {fsize}" if fsize else f"{fpct:.1f}%"
+                lines.append(f"  {ficon} {fname} ({meta})")
+            if len(files) > 8:
+                lines.append(f"  …… 等共 {len(files)} 個文件")
+
+        if bucket == "completed":
+            lines.append(f"\n💡 發送「分享 {task_id}」可立即生成網盤分享鏈接。")
+        elif bucket in ("downloading", "transferring", "queued", "suspending"):
+            lines.append(f"\n💡 發送「取消 {task_id}」可取消該任務，發送「進度」返回全部任務總覽。")
         return "\n".join(lines)
 
     def _handle_share_task(self, task_id: str, ctx: CommandContext) -> str:
@@ -2003,7 +2332,7 @@ class AnimeBotHandler:
                 "\n⬇️ 離線下載（Cloudreve）\n"
                 "  • 下載 #序號 或 下載 <磁力鏈接> — 離線下載並自動回傳分享\n"
                 "  • 已下載 [番名/集數/簡繁] — 查看或檢索本群已有分享鏈接\n"
-                "  • 任務 / 進度 — 查看下載中與已完成任務\n"
+                "  • 任務 / 進度 [任務ID] — 查看剩餘任務進度總覽或單任務詳情\n"
                 "  • 分享 <任務ID> ｜ 取消 <任務ID>"
             )
 
@@ -2102,8 +2431,12 @@ class AnimeBotHandler:
         if m_dl:
             return self._handle_download_command(session_key, m_dl.group(1), reply_fn, context, force=False)
 
-        if re.fullmatch(r"/?(?:任務|任务|進度|进度|tasks?|status)", text, re.IGNORECASE):
-            return self._handle_list_tasks()
+        m_tasks = re.fullmatch(r"/?(?:任務|任务|進度|进度|tasks?|status)(?:\s+([A-Za-z0-9_\u4e00-\u9fff-]+))?", text, re.IGNORECASE)
+        if m_tasks:
+            arg_tid = (m_tasks.group(1) or "").strip()
+            if arg_tid and arg_tid.lower() not in ("list", "all", "列表", "全部"):
+                return self._handle_task_detail(arg_tid, context)
+            return self._handle_list_tasks(context)
 
         m_share = re.fullmatch(r"/?(?:分享|share)\s+([A-Za-z0-9_-]+)", text, re.IGNORECASE)
         if m_share:
