@@ -24,6 +24,8 @@ from qq_bot import (
     BotConfig,
     BuildInfo,
     CommandContext,
+    DownloadHistoryStore,
+    DownloadRecord,
     QQBotClient,
     QQBotSigner,
     QQBotWebhookApp,
@@ -153,6 +155,8 @@ class QQBotWebhookTest(unittest.TestCase):
             page_size=3,
             workers=2,
             whitelist_enabled=False,
+            update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
+            download_history_file="",
         )
         base = f"http://127.0.0.1:{self.mock_qq.port}"
         client = QQBotClient(
@@ -497,6 +501,8 @@ class CloudreveIntegrationTest(unittest.TestCase):
             workers=2,
             whitelist_enabled=False,
             task_limits=TaskLimitsConfig(max_concurrent_per_group=0, submit_interval_seconds=0, limits_file=""),
+            update_notify=UpdateNotifyConfig(enabled=False, state_file=""),
+            download_history_file="",
             cloudreve=cr_cfg,
         )
         qq_base = f"http://127.0.0.1:{self.mock_qq.port}"
@@ -569,6 +575,20 @@ class CloudreveIntegrationTest(unittest.TestCase):
         self.assertIn("cloudreve://my/anime", self.mock_cr.created_folders)
         self.assertEqual(len(self.mock_cr.shares), 1)
         self.assertTrue(self.mock_cr.shares[0]["uri"].startswith("cloudreve://my/anime/"))
+
+        # 自動完成分享後應已記入該群的下載歷史，後續再搜「葬送的芙莉蓮」會直接顯示已有分享鏈接
+        self.mock_qq.event.clear()
+        self._post_event({
+            "id": "EV_CR_HIST_1", "op": 0, "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": "MSG_SEARCH_AFTER_DL", "group_openid": "GRP_1",
+                "content": " 葬送的芙莉蓮 ", "author": {"member_openid": "MEM_2"},
+            },
+        })
+        self.assertTrue(self.mock_qq.event.wait(timeout=5))
+        after_content = self.mock_qq.sent_messages[-1][1]["content"]
+        self.assertIn("本群已下載", after_content)
+        self.assertIn("https://pan.example.com/s/g2guA", after_content)
 
         # 3. 查詢「任務」與手動「分享 agr0hj」以及「取消 agr0hj」
         self.mock_qq.event.clear()
@@ -899,6 +919,89 @@ class TaskQuotaTest(unittest.TestCase):
         self.assertIn("第5集 [簡體]", r_combo)
         self.assertIn("共 1 條", r_combo)
         self.assertIn("[05]", r_combo)
+
+
+class DownloadHistoryTest(unittest.TestCase):
+    def test_11_group_download_history_search_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "download_history.json"
+            store = DownloadHistoryStore(hist_path)
+            ep1_hash = f"{1:040x}"
+            share_url = "https://pan.example.com/s/frieren01"
+
+            # 1. 記錄 GROUP_A 的下載與分享並驗證持久化重載
+            store.record(DownloadRecord(
+                scope_id="GROUP_A",
+                title="[喵萌奶茶屋] 葬送的芙莉莲 [01][1080p][簡日雙語]",
+                keyword="葬送的芙莉莲",
+                info_hash=ep1_hash,
+                task_id="T_OLD_1",
+                target_name="[喵萌奶茶屋] 葬送的芙莉莲 [01][1080p][簡日雙語].mkv",
+                target_uri="cloudreve://my/anime/[喵萌奶茶屋] 葬送的芙莉莲 [01][1080p][簡日雙語].mkv",
+                share_url=share_url,
+                downloaded_by="USER_A1",
+            ))
+            self.assertTrue(hist_path.is_file())
+
+            reloaded = DownloadHistoryStore(hist_path)
+            found = reloaded.find_by_hash("GROUP_A", ep1_hash)
+            self.assertIsNotNone(found)
+            assert found is not None
+            self.assertEqual(found.share_url, share_url)
+
+            stub_cr = _StubCloudreve()
+            handler = AnimeBotHandler(FakeSpider(), page_size=5, cloudreve=stub_cr, history=reloaded)  # type: ignore[arg-type]
+            ctx_a = CommandContext(user_id="USER_A2", group_id="GROUP_A")
+            ctx_b = CommandContext(user_id="USER_B1", group_id="GROUP_B")
+
+            # 2. 本群搜索番劇時，頂部與對應條目均直接顯示已有分享鏈接
+            r_search_a = handler.handle_command("s_a", "葬送的芙莉莲", ctx=ctx_a)
+            self.assertIn("📦 本群已下載", r_search_a)
+            self.assertIn(f"✅ 本群已有分享：{share_url}", r_search_a)
+
+            # 按集數與簡體篩選也能命中對應記錄，不匹配的集數/繁體則不誤顯示
+            r_ep1 = handler.handle_command("s_a", "葬送的芙莉莲 第1集", ctx=ctx_a)
+            self.assertIn("📦 本群已下載", r_ep1)
+            self.assertIn(share_url, r_ep1)
+
+            r_chs = handler.handle_command("s_a", "葬送的芙莉莲 简体", ctx=ctx_a)
+            self.assertIn("📦 本群已下載", r_chs)
+            self.assertIn(share_url, r_chs)
+
+            r_ep5 = handler.handle_command("s_a", "葬送的芙莉莲 第5集", ctx=ctx_a)
+            self.assertNotIn("📦 本群已下載", r_ep5)
+            self.assertNotIn(share_url, r_ep5)
+
+            r_cht = handler.handle_command("s_a", "葬送的芙莉莲 繁体", ctx=ctx_a)
+            self.assertNotIn("📦 本群已下載", r_cht)
+            self.assertNotIn(share_url, r_cht)
+
+            # 3. 群組隔離：GROUP_B 搜索不會看到 GROUP_A 的分享記錄
+            r_search_b = handler.handle_command("s_b", "葬送的芙莉莲", ctx=ctx_b)
+            self.assertNotIn("📦 本群已下載", r_search_b)
+            self.assertNotIn(share_url, r_search_b)
+
+            # 4. 本群重複「下載 #1」直接秒回已有分享，不重複觸發 Cloudreve 下載；「強制下載 #1」則真正提交新任務
+            handler.handle_command("s_a", "葬送的芙莉莲", ctx=ctx_a)
+            r_dup_dl = handler.handle_command("s_a", "下载 #1", ctx=ctx_a)
+            self.assertIn("本群已下載過該資源", r_dup_dl)
+            self.assertIn(share_url, r_dup_dl)
+            self.assertEqual(stub_cr._n, 0)
+
+            r_force_dl = handler.handle_command("s_a", "强制下载 #1", ctx=ctx_a)
+            self.assertIn("任務 ID：T1", r_force_dl)
+            self.assertEqual(stub_cr._n, 1)
+
+            # 5. 「已下載」與「已下載 番名 集數」直接檢索本群歷史
+            r_hist_list = handler.handle_command("s_a", "已下载", ctx=ctx_a)
+            self.assertIn(share_url, r_hist_list)
+            self.assertIn("葬送的芙莉莲", r_hist_list)
+
+            r_hist_q = handler.handle_command("s_a", "已下载 芙莉莲 第1集", ctx=ctx_a)
+            self.assertIn(share_url, r_hist_q)
+
+            r_hist_b = handler.handle_command("s_b", "已下载", ctx=ctx_b)
+            self.assertIn("暫無已下載的番劇記錄", r_hist_b)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@
     "notify_users": [],
     "state_file": "data/last_notified_commit.json"
   },
+  "download_history_file": "data/download_history.json",
   "cloudreve": {
     "enabled": true,
     "base_url": "https://pan.example.com",

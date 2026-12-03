@@ -36,6 +36,7 @@ import requests
 
 from cloudreve_client import CloudreveClient, CloudreveConfig, format_size, normalize_cloudreve_uri
 from mikan_spider import (
+    HASH_RE,
     SUBTITLE_LABELS,
     Bangumi,
     MikanSpider,
@@ -43,6 +44,8 @@ from mikan_spider import (
     filter_by_episode,
     filter_by_subtitle,
     filter_torrents,
+    match_episode,
+    match_subtitle,
     normalize_subtitle,
 )
 
@@ -90,6 +93,7 @@ class BotConfig:
     allowed_users: list[str] = field(default_factory=list)
     task_limits: "TaskLimitsConfig" = field(default_factory=lambda: TaskLimitsConfig())
     update_notify: "UpdateNotifyConfig" = field(default_factory=lambda: UpdateNotifyConfig())
+    download_history_file: str = "data/download_history.json"
     cloudreve: CloudreveConfig = field(default_factory=CloudreveConfig)
 
     @classmethod
@@ -164,6 +168,7 @@ class BotConfig:
             allowed_users=[str(x).strip() for x in (data.get("allowed_users") or []) if str(x).strip()],
             task_limits=TaskLimitsConfig.from_dict(tl_raw),
             update_notify=UpdateNotifyConfig.from_dict(un_raw),
+            download_history_file=str(os.getenv("QQ_BOT_HISTORY_FILE", data.get("download_history_file", "data/download_history.json"))),
             cloudreve=CloudreveConfig.from_dict(cr_raw),
         )
 
@@ -369,6 +374,198 @@ class UpdateNotifier:
                 self._save_last_sha(info)
                 return True, f"✅ 已推送更新提醒（版本 {info.short_sha}）：成功 {ok_cnt} 個，失敗 {fail_cnt} 個。"
             return False, f"⚠️ 更新提醒推送全部失敗（失敗 {fail_cnt} 個），請檢查機器人主動消息權限或白名單群狀態。"
+
+
+# ---------------------------------------------------------------------------
+# 分群已下載番劇與分享鏈接持久化記錄
+# ---------------------------------------------------------------------------
+@dataclass
+class DownloadRecord:
+    scope_id: str
+    share_url: str
+    title: str = ""
+    target_name: str = ""
+    target_uri: str = ""
+    info_hash: str = ""
+    task_id: str = ""
+    size: str = ""
+    keyword: str = ""
+    downloaded_by: str = ""
+    created_at: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.target_name or self.title or self.keyword or self.task_id
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "scope_id": self.scope_id,
+            "share_url": self.share_url,
+            "title": self.title,
+            "target_name": self.target_name,
+            "target_uri": self.target_uri,
+            "info_hash": self.info_hash,
+            "task_id": self.task_id,
+            "size": self.size,
+            "keyword": self.keyword,
+            "downloaded_by": self.downloaded_by,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> DownloadRecord:
+        return cls(
+            scope_id=str(d.get("scope_id", "")).strip().upper(),
+            share_url=str(d.get("share_url", "")).strip(),
+            title=str(d.get("title", "")).strip(),
+            target_name=str(d.get("target_name", "")).strip(),
+            target_uri=str(d.get("target_uri", "")).strip(),
+            info_hash=str(d.get("info_hash", "")).strip().lower(),
+            task_id=str(d.get("task_id", "")).strip(),
+            size=str(d.get("size", "")).strip(),
+            keyword=str(d.get("keyword", "")).strip(),
+            downloaded_by=str(d.get("downloaded_by", "")).strip(),
+            created_at=str(d.get("created_at", "")).strip(),
+        )
+
+
+class DownloadHistoryStore:
+    """線程安全的分群下載歷史記錄與分享鏈接檢索器（按 scope_id 隔離並持久化至 JSON）。"""
+
+    def __init__(self, storage_path: str | Path | None = "data/download_history.json"):
+        self._lock = threading.Lock()
+        self.storage_path: Path | None = Path(storage_path) if storage_path else None
+        self._records: dict[str, list[DownloadRecord]] = {}
+        self._load()
+
+    @staticmethod
+    def _norm_scope(scope_id: str) -> str:
+        return (scope_id or "").strip().upper() or "GLOBAL"
+
+    @staticmethod
+    def extract_hash(magnet_or_text: str) -> str:
+        m = HASH_RE.search(magnet_or_text or "")
+        return m.group(1).lower() if m else ""
+
+    def _load(self) -> None:
+        if not self.storage_path or not self.storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            scopes = raw.get("scopes") if isinstance(raw, dict) else None
+            if isinstance(scopes, dict):
+                for scope, items in scopes.items():
+                    if isinstance(items, list):
+                        self._records[self._norm_scope(scope)] = [
+                            DownloadRecord.from_dict(x) for x in items if isinstance(x, dict) and x.get("share_url")
+                        ]
+        except Exception:
+            LOG.exception("讀取下載歷史記錄失敗: %s", self.storage_path)
+
+    def _save_unlocked(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "scopes": {
+                    scope: [r.to_dict() for r in items]
+                    for scope, items in self._records.items()
+                    if items
+                }
+            }
+            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.storage_path)
+        except Exception:
+            LOG.exception("保存下載歷史記錄失敗: %s", self.storage_path)
+
+    def record(self, rec: DownloadRecord) -> None:
+        """記錄（或更新）某群已下載番劇的分享鏈接，最新記錄排在最前。"""
+        if not rec.share_url:
+            return
+        key = self._norm_scope(rec.scope_id)
+        rec.scope_id = key
+        rec.info_hash = rec.info_hash.strip().lower()
+        if not rec.created_at:
+            rec.created_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+        with self._lock:
+            items = self._records.setdefault(key, [])
+            # 去重：若同 hash / 同 task_id / 同 target_uri 已存在則替換並移到最前
+            new_items: list[DownloadRecord] = [rec]
+            for old in items:
+                same_hash = bool(rec.info_hash and old.info_hash == rec.info_hash)
+                same_task = bool(rec.task_id and old.task_id == rec.task_id)
+                same_uri = bool(rec.target_uri and old.target_uri == rec.target_uri)
+                if same_hash or same_task or same_uri:
+                    # 保留舊記錄裡更完整的原標題/關鍵詞/hash
+                    if not rec.title and old.title:
+                        rec.title = old.title
+                    if not rec.keyword and old.keyword:
+                        rec.keyword = old.keyword
+                    if not rec.info_hash and old.info_hash:
+                        rec.info_hash = old.info_hash
+                    continue
+                new_items.append(old)
+            self._records[key] = new_items[:500]
+            self._save_unlocked()
+
+    def find_by_hash(self, scope_id: str, info_hash: str) -> DownloadRecord | None:
+        h = (info_hash or "").strip().lower()
+        if not h:
+            return None
+        key = self._norm_scope(scope_id)
+        with self._lock:
+            for r in self._records.get(key) or ():
+                if r.info_hash == h:
+                    return r
+        return None
+
+    def list_recent(self, scope_id: str, limit: int = 10) -> list[DownloadRecord]:
+        key = self._norm_scope(scope_id)
+        with self._lock:
+            return list((self._records.get(key) or ())[:limit])
+
+    def search(self, scope_id: str, keyword: str = "", *,
+               episode: int | None = None,
+               subtitle: str | None = None,
+               include: list[str] | None = None,
+               exclude: list[str] | None = None,
+               limit: int = 10) -> list[DownloadRecord]:
+        """在指定群的已下載記錄中檢索匹配番劇（支持關鍵字、集數、簡繁與 +/- 過濾）。"""
+        key = self._norm_scope(scope_id)
+        kw_parts = [p.lower() for p in (keyword or "").split() if p.strip()]
+        inc = [k.lower() for k in (include or [])]
+        exc = [k.lower() for k in (exclude or [])]
+
+        with self._lock:
+            candidates = list(self._records.get(key) or ())
+
+        exact_ep: list[DownloadRecord] = []
+        other: list[DownloadRecord] = []
+        for r in candidates:
+            haystack = f"{r.title} {r.target_name} {r.keyword}".lower()
+            if kw_parts and not all(p in haystack for p in kw_parts):
+                continue
+            if inc and not all(k in haystack for k in inc):
+                continue
+            if exc and any(k in haystack for k in exc):
+                continue
+            if subtitle and not match_subtitle(f"{r.title} {r.target_name}", subtitle):
+                continue
+            if episode is not None:
+                sc = max(match_episode(r.title, episode), match_episode(r.target_name, episode))
+                if sc == 0:
+                    continue
+                if sc == 2:
+                    exact_ep.append(r)
+                else:
+                    other.append(r)
+            else:
+                other.append(r)
+
+        return (exact_ep + other)[:limit]
 
 
 @dataclass
@@ -1052,6 +1249,8 @@ class SearchSession:
     subgroup_id: int | None = None
     base_label: str = ""
     raw_torrents: list[Torrent] = field(default_factory=list)
+    scope_id: str = ""
+    cached_records: list[DownloadRecord] = field(default_factory=list)
 
 
 HELP_SEARCH_TEXT = (
@@ -1075,16 +1274,19 @@ HELP_SEARCH_TEXT = (
 
 HELP_DOWNLOAD_TEXT = (
     "⬇️ 【網盤離線下載指令詳解】\n"
-    "1. 提交離線下載（完成後自動建立分享鏈接回傳）：\n"
-    "   • @機器人 下載 #1（從上次搜索結果選取）\n"
+    "1. 提交離線下載（完成後自動建立分享鏈接回傳，並記錄到本群已下載）：\n"
+    "   • @機器人 下載 #1（若本群已下載過會直接返回已有分享鏈接）\n"
+    "   • @機器人 強制下載 #1（強制重新下載）\n"
     "   • @機器人 下載 magnet:?xt=urn:btih:...\n"
-    "2. 查詢任務與進度：\n"
+    "2. 查看／搜索本群已下載番劇與分享鏈接：\n"
+    "   • @機器人 已下載  或  @機器人 已下載 芙莉蓮 [第5集] [簡體]\n"
+    "3. 查詢進行中任務與進度：\n"
     "   • @機器人 任務  或  @機器人 進度\n"
-    "3. 手動生成分享鏈接（適合超時或歷史已完成任務）：\n"
+    "4. 手動生成分享鏈接（適合超時或歷史已完成任務）：\n"
     "   • @機器人 分享 <任務ID>\n"
-    "4. 取消進行中的任務：\n"
+    "5. 取消進行中的任務：\n"
     "   • @機器人 取消 <任務ID>\n"
-    "5. 查看當前群並發上限與冷卻時間：\n"
+    "6. 查看當前群並發上限與冷卻時間：\n"
     "   • @機器人 限額"
 )
 
@@ -1109,13 +1311,15 @@ class AnimeBotHandler:
                  cloudreve: CloudreveClient | None = None,
                  whitelist: WhitelistManager | None = None,
                  quota: TaskQuotaManager | None = None,
-                 notifier: UpdateNotifier | None = None):
+                 notifier: UpdateNotifier | None = None,
+                 history: DownloadHistoryStore | None = None):
         self.spider = spider
         self.page_size = page_size
         self.cloudreve = cloudreve
         self.whitelist = whitelist
         self.quota = quota
         self.notifier = notifier
+        self.history = history
         self.sessions = TTLCache(maxsize=1024, ttl=1800.0)
         self._stop_event = threading.Event()
         self._watch_lock = threading.Lock()
@@ -1197,6 +1401,11 @@ class AnimeBotHandler:
         total = len(sess.torrents)
         if total == 0:
             lines = [f"未找到與「{sess.label}」匹配的資源。"]
+            if sess.cached_records:
+                lines.append("\n📦 本群已下載（可直接打開分享）：")
+                for i, rec in enumerate(sess.cached_records[:5], 1):
+                    lines.append(f"  {i}. {rec.display_name}")
+                    lines.append(f"     分享：{rec.share_url}")
             if sess.bangumis:
                 lines.append("\n匹配到的番劇條目：")
                 for b in sess.bangumis[:5]:
@@ -1212,6 +1421,12 @@ class AnimeBotHandler:
         end = min(start + self.page_size, total)
 
         lines: list[str] = [f"🔍 {sess.label}（共 {total} 條，第 {page}/{total_pages} 頁）"]
+        if page == 1 and sess.cached_records:
+            lines.append("📦 本群已下載（可直接打開分享）：")
+            for i, rec in enumerate(sess.cached_records[:3], 1):
+                meta_s = f" ({rec.size})" if rec.size else ""
+                lines.append(f"  ★ {rec.display_name}{meta_s}")
+                lines.append(f"     分享：{rec.share_url}")
         if page == 1 and sess.bangumis:
             bgm_str = " | ".join(f"[{b.id}]{b.title}" for b in sess.bangumis[:4])
             lines.append(f"📺 番劇ID：{bgm_str}")
@@ -1222,7 +1437,14 @@ class AnimeBotHandler:
             lines.append(f"\n[{idx + 1}] {t.title}")
             if meta:
                 lines.append(f"    {meta}")
-            lines.append(f"    {self.short_magnet(t)}")
+            existing = (
+                self.history.find_by_hash(sess.scope_id, t.info_hash)
+                if (self.history and sess.scope_id and t.info_hash) else None
+            )
+            if existing:
+                lines.append(f"    ✅ 本群已有分享：{existing.share_url}")
+            else:
+                lines.append(f"    {self.short_magnet(t)}")
 
         if total_pages > 1:
             lines.append("\n💡 回覆「下一頁」/「p頁碼」翻頁，回覆「#序號」看詳情，回覆「下載 #序號」推送網盤離線下載。")
@@ -1249,7 +1471,12 @@ class AnimeBotHandler:
         return "\n\n".join(blocks)
 
     def _start_download_watcher(self, task_id: str, display_title: str,
-                                reply_fn: Callable[[str], Any] | None) -> None:
+                                reply_fn: Callable[[str], Any] | None,
+                                *,
+                                scope_id: str = "",
+                                info_hash: str = "",
+                                search_keyword: str = "",
+                                user_id: str = "") -> None:
         if not self.cloudreve or not reply_fn or not task_id:
             return
         with self._watch_lock:
@@ -1282,6 +1509,20 @@ class AnimeBotHandler:
                             share_url = self.cloudreve.create_share_link(target_uri)
                             dl = ((task.get("summary") or {}).get("props") or {}).get("download") or {}
                             total_size = format_size(dl.get("total", 0)) if dl.get("total") else ""
+                            if self.history and scope_id:
+                                dl_hash = info_hash or str(dl.get("hash") or "").strip().lower()
+                                self.history.record(DownloadRecord(
+                                    scope_id=scope_id,
+                                    share_url=share_url,
+                                    title=display_title,
+                                    target_name=target_name or display_title,
+                                    target_uri=target_uri,
+                                    info_hash=dl_hash,
+                                    task_id=task_id,
+                                    size=total_size,
+                                    keyword=search_keyword,
+                                    downloaded_by=user_id,
+                                ))
                             lines = [
                                 "🎉 離線下載完成！",
                                 f"名稱：{target_name or display_title}",
@@ -1435,13 +1676,16 @@ class AnimeBotHandler:
 
     def _handle_download_command(self, session_key: str, arg: str,
                                  reply_fn: Callable[[str], Any] | None,
-                                 ctx: CommandContext) -> str:
+                                 ctx: CommandContext,
+                                 force: bool = False) -> str:
         if not self.cloudreve:
             return "尚未配置 Cloudreve 網盤，請先在 config.json 填寫 cloudreve 節點（base_url / email / password）。"
 
         target_arg = arg.strip()
         magnet_or_url = ""
         title = ""
+        info_hash = ""
+        search_keyword = ""
 
         # 支援「下載 #1」或「下載 1」從上次搜索結果提取
         m_num = re.fullmatch(r"#?(\d+)", target_arg)
@@ -1455,13 +1699,32 @@ class AnimeBotHandler:
             item = sess.torrents[idx - 1]
             magnet_or_url = self.short_magnet(item)
             title = item.title
+            info_hash = item.info_hash or DownloadHistoryStore.extract_hash(magnet_or_url)
+            search_keyword = sess.base_keyword
         elif target_arg.lower().startswith(("magnet:", "http://", "https://")):
             magnet_or_url = target_arg
             title = target_arg[:60]
+            info_hash = DownloadHistoryStore.extract_hash(target_arg)
         else:
             return "用法：下載 #序號（從上次搜索結果選擇）或 下載 magnet:?xt=urn:btih:..."
 
         scope = self._quota_scope(ctx)
+        # 若本群已下載過相同 hash 且非強制重下，直接返回已有分享鏈接
+        if not force and self.history and info_hash:
+            existing = self.history.find_by_hash(scope, info_hash)
+            if existing:
+                lines = [
+                    "⚡ 本群已下載過該資源，直接為你奉上已有分享鏈接：",
+                    f"名稱：{existing.display_name}",
+                ]
+                if existing.size:
+                    lines.append(f"大小：{existing.size}")
+                if existing.target_uri:
+                    lines.append(f"位置：{existing.target_uri}")
+                lines.append(f"分享鏈接：{existing.share_url}")
+                lines.append("（若分享鏈接已過期，可發送「強制下載 " + target_arg + "」重新提交）")
+                return "\n".join(lines)
+
         lease: tuple[str, float | None] | None = None
         if self.quota:
             try:
@@ -1487,7 +1750,10 @@ class AnimeBotHandler:
         if self.quota and lease:
             self.quota.commit_slot(scope, lease[0], task_id)
         dst = normalize_cloudreve_uri(self.cloudreve.config.dst_uri)
-        self._start_download_watcher(task_id, title, reply_fn)
+        self._start_download_watcher(
+            task_id, title, reply_fn,
+            scope_id=scope, info_hash=info_hash, search_keyword=search_keyword, user_id=ctx.user_id,
+        )
         return (
             f"✅ 已提交離線下載到 {dst}\n"
             f"任務 ID：{task_id}\n"
@@ -1522,7 +1788,7 @@ class AnimeBotHandler:
         lines.append("\n💡 發送「分享 <任務ID>」可生成分享鏈接，發送「取消 <任務ID>」可取消進行中任務。")
         return "\n".join(lines)
 
-    def _handle_share_task(self, task_id: str) -> str:
+    def _handle_share_task(self, task_id: str, ctx: CommandContext) -> str:
         if not self.cloudreve:
             return "尚未配置 Cloudreve 網盤。"
         try:
@@ -1534,6 +1800,20 @@ class AnimeBotHandler:
                 return f"任務 [{task_id}] 當前狀態為 {status}，尚未完成，無法建立分享鏈接。"
             target_uri, target_name = self.cloudreve.resolve_task_target_uri(task)
             share_url = self.cloudreve.create_share_link(target_uri)
+            if self.history:
+                dl = ((task.get("summary") or {}).get("props") or {}).get("download") or {}
+                total_size = format_size(dl.get("total", 0)) if dl.get("total") else ""
+                self.history.record(DownloadRecord(
+                    scope_id=self._quota_scope(ctx),
+                    share_url=share_url,
+                    title=target_name,
+                    target_name=target_name,
+                    target_uri=target_uri,
+                    info_hash=str(dl.get("hash") or "").strip().lower(),
+                    task_id=task_id,
+                    size=total_size,
+                    downloaded_by=ctx.user_id,
+                ))
             return (
                 f"🔗 已為任務 [{task_id}] 生成分享鏈接：\n"
                 f"名稱：{target_name}\n"
@@ -1542,6 +1822,39 @@ class AnimeBotHandler:
             )
         except Exception as exc:
             return f"為任務 [{task_id}] 生成分享鏈接失敗：{exc}"
+
+    def _handle_history_command(self, query: str, ctx: CommandContext) -> str:
+        if not self.history:
+            return "尚未啟用下載歷史記錄功能。"
+        scope = self._quota_scope(ctx)
+        raw_q = (query or "").strip()
+        if not raw_q:
+            recs = self.history.list_recent(scope, limit=10)
+            if not recs:
+                return "本群暫無已下載的番劇記錄。"
+            lines = [f"📦 本群最近已下載番劇（共 {len(recs)} 條）："]
+            for i, r in enumerate(recs, 1):
+                meta = f" ({r.size})" if r.size else ""
+                lines.append(f"\n[{i}] {r.display_name}{meta}")
+                lines.append(f"    分享：{r.share_url}")
+            lines.append("\n💡 可發送「已下載 <關鍵詞> [第N集] [簡體/繁體]」精準檢索已有分享。")
+            return "\n".join(lines)
+
+        tokens, inc, exc = self.split_filters(raw_q.split())
+        tokens, ep_num = self.extract_episode_from_tokens(tokens)
+        tokens, sub_lang = self.extract_subtitle_from_tokens(tokens)
+        kw = " ".join(tokens).strip()
+        recs = self.history.search(
+            scope, kw, episode=ep_num, subtitle=sub_lang, include=inc, exclude=exc, limit=10,
+        )
+        if not recs:
+            return f"本群已下載記錄中未找到與「{raw_q}」匹配的番劇，可直接發送番劇名從蜜柑計劃搜索。"
+        lines = [f"📦 本群已下載匹配結果「{raw_q}」（共 {len(recs)} 條）："]
+        for i, r in enumerate(recs, 1):
+            meta = f" ({r.size})" if r.size else ""
+            lines.append(f"\n[{i}] {r.display_name}{meta}")
+            lines.append(f"    分享：{r.share_url}")
+        return "\n".join(lines)
 
     def _handle_cancel_task(self, task_id: str) -> str:
         if not self.cloudreve:
@@ -1685,10 +1998,11 @@ class AnimeBotHandler:
             "  • 字幕組 <番劇ID> ｜ 番劇 <番劇ID> [字幕組ID] [第N集] [簡體/繁體]"
         )
 
-        if self.cloudreve is not None or self.quota is not None:
+        if self.cloudreve is not None or self.quota is not None or self.history is not None:
             sections.append(
                 "\n⬇️ 離線下載（Cloudreve）\n"
                 "  • 下載 #序號 或 下載 <磁力鏈接> — 離線下載並自動回傳分享\n"
+                "  • 已下載 [番名/集數/簡繁] — 查看或檢索本群已有分享鏈接\n"
                 "  • 任務 / 進度 — 查看下載中與已完成任務\n"
                 "  • 分享 <任務ID> ｜ 取消 <任務ID>"
             )
@@ -1775,17 +2089,25 @@ class AnimeBotHandler:
         if quota_reply is not None:
             return quota_reply
 
-        # 1) Cloudreve 離線下載與任務管理指令
+        # 1) Cloudreve 離線下載、已下載記錄與任務管理指令
+        m_hist = re.match(r"^/?(?:已下載|已下载|下載記錄|下载记录|歷史|历史|history)(?:\s+(.*))?$", text, re.IGNORECASE)
+        if m_hist:
+            return self._handle_history_command(m_hist.group(1) or "", context)
+
+        m_force_dl = re.match(r"^/?(?:強制下載|强制下载|force[-_]?dl)\s+(.+)$", text, re.IGNORECASE)
+        if m_force_dl:
+            return self._handle_download_command(session_key, m_force_dl.group(1), reply_fn, context, force=True)
+
         m_dl = re.match(r"^/?(?:下載|下载|dl|download)\s+(.+)$", text, re.IGNORECASE)
         if m_dl:
-            return self._handle_download_command(session_key, m_dl.group(1), reply_fn, context)
+            return self._handle_download_command(session_key, m_dl.group(1), reply_fn, context, force=False)
 
         if re.fullmatch(r"/?(?:任務|任务|進度|进度|tasks?|status)", text, re.IGNORECASE):
             return self._handle_list_tasks()
 
         m_share = re.fullmatch(r"/?(?:分享|share)\s+([A-Za-z0-9_-]+)", text, re.IGNORECASE)
         if m_share:
-            return self._handle_share_task(m_share.group(1))
+            return self._handle_share_task(m_share.group(1), context)
 
         m_cancel = re.fullmatch(r"/?(?:取消|cancel)\s+([A-Za-z0-9_-]+)", text, re.IGNORECASE)
         if m_cancel:
@@ -1823,16 +2145,19 @@ class AnimeBotHandler:
             return self.format_item_detail(sess, nums)
 
         # 2.4) 單獨切換簡繁字幕（如「簡體」「繁體」「chs」「cht」「全部字幕」）：即時篩選上次搜索結果
+        scope = self._quota_scope(context)
         if re.fullmatch(r"/?(?:全部字幕|不限字幕|重置字幕|all\s*sub)", text, re.IGNORECASE):
             prev_sub: SearchSession | None = self.sessions.get(session_key)
             if not prev_sub or not (prev_sub.raw_torrents or prev_sub.torrents):
                 return "暫無搜索記錄，請先搜索番劇。"
             base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
             base_lbl = prev_sub.base_label or prev_sub.label
+            cached = self.history.search(scope, prev_sub.base_keyword, limit=5) if (self.history and prev_sub.base_keyword) else []
             sess = SearchSession(
                 label=base_lbl, bangumis=prev_sub.bangumis, torrents=base_items, page=1,
                 base_keyword=prev_sub.base_keyword, bangumi_id=prev_sub.bangumi_id,
                 subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
+                scope_id=scope, cached_records=cached,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
@@ -1845,11 +2170,13 @@ class AnimeBotHandler:
             base_items = list(prev_sub.raw_torrents or prev_sub.torrents)
             base_lbl = prev_sub.base_label or prev_sub.label
             filtered = filter_by_subtitle(base_items, sub_only)
+            cached = self.history.search(scope, prev_sub.base_keyword, subtitle=sub_only, limit=5) if (self.history and prev_sub.base_keyword) else []
             sess = SearchSession(
                 label=f"{base_lbl} [{SUBTITLE_LABELS[sub_only]}]",
                 bangumis=prev_sub.bangumis, torrents=filtered, page=1,
                 base_keyword=prev_sub.base_keyword, bangumi_id=prev_sub.bangumi_id,
                 subgroup_id=prev_sub.subgroup_id, base_label=base_lbl, raw_torrents=base_items,
+                scope_id=scope, cached_records=cached,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
@@ -1881,10 +2208,18 @@ class AnimeBotHandler:
                 base_label += f" ({' '.join(['+' + x for x in ep_only_inc] + ['-' + x for x in ep_only_exc])})"
             final_torrents = filter_by_subtitle(raw_torrents, ep_only_sub) if ep_only_sub else raw_torrents
             label = base_label + (f" [{SUBTITLE_LABELS[ep_only_sub]}]" if ep_only_sub else "")
+            cached = (
+                self.history.search(
+                    scope, prev.base_keyword, episode=ep_only, subtitle=ep_only_sub,
+                    include=ep_only_inc, exclude=ep_only_exc, limit=5,
+                )
+                if (self.history and prev.base_keyword) else []
+            )
             sess = SearchSession(
                 label=label, bangumis=bangumis, torrents=final_torrents, page=1,
                 base_keyword=prev.base_keyword, bangumi_id=prev.bangumi_id, subgroup_id=prev.subgroup_id,
                 base_label=base_label, raw_torrents=raw_torrents,
+                scope_id=scope, cached_records=cached,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
@@ -1935,6 +2270,7 @@ class AnimeBotHandler:
                 label=label, torrents=final_torrents, page=1,
                 bangumi_id=bgm_id, subgroup_id=subgroup_id,
                 base_label=base_label, raw_torrents=raw_torrents,
+                scope_id=scope,
             )
             self.sessions.set(session_key, sess)
             return self.format_page(sess, 1)
@@ -1949,6 +2285,14 @@ class AnimeBotHandler:
         if not keyword:
             return "請輸入要搜索的番劇關鍵字，例如：葬送的芙莉蓮 第5集 簡體"
 
+        cached_records = (
+            self.history.search(
+                scope, keyword, episode=ep_num, subtitle=sub_lang,
+                include=inc, exclude=exc, limit=5,
+            )
+            if self.history else []
+        )
+
         try:
             if ep_num is not None:
                 res = self.spider.search_episode(keyword, ep_num)
@@ -1956,6 +2300,11 @@ class AnimeBotHandler:
                 res = self.spider.search(keyword)
         except Exception as err:
             LOG.exception("爬取 mikanani 失敗: keyword=%s ep=%s", keyword, ep_num)
+            if cached_records:
+                lines = [f"⚠️ 訪問蜜柑計劃失敗，但本群已有「{keyword}」的已下載分享："]
+                for i, rec in enumerate(cached_records, 1):
+                    lines.append(f"  {i}. {rec.display_name}\n     分享：{rec.share_url}")
+                return "\n".join(lines)
             return f"搜索「{keyword}」時訪問蜜柑計劃失敗：{err}"
 
         raw_torrents = filter_torrents(res.torrents, inc, exc)
@@ -1967,6 +2316,7 @@ class AnimeBotHandler:
         sess = SearchSession(
             label=label, bangumis=res.bangumis, torrents=final_torrents, page=1,
             base_keyword=keyword, base_label=base_label, raw_torrents=raw_torrents,
+            scope_id=scope, cached_records=cached_records,
         )
         self.sessions.set(session_key, sess)
         return self.format_page(sess, 1)
@@ -1982,7 +2332,8 @@ class QQBotWebhookApp:
                  cloudreve: CloudreveClient | None = None,
                  whitelist: WhitelistManager | None = None,
                  quota: TaskQuotaManager | None = None,
-                 notifier: UpdateNotifier | None = None):
+                 notifier: UpdateNotifier | None = None,
+                 history: DownloadHistoryStore | None = None):
         if not config.app_id or not config.app_secret:
             raise ValueError("必須配置 app_id 與 app_secret（可通過環境變數 QQ_BOT_APP_ID / QQ_BOT_SECRET 或 config.json 設置）")
         self.config = config
@@ -2020,10 +2371,11 @@ class QQBotWebhookApp:
         self.notifier = notifier if notifier is not None else UpdateNotifier(
             config.update_notify, self.client, whitelist=self.whitelist,
         )
+        self.history = history if history is not None else DownloadHistoryStore(config.download_history_file)
         self.handler = AnimeBotHandler(
             self.spider, page_size=config.page_size,
             cloudreve=self.cloudreve, whitelist=self.whitelist,
-            quota=self.quota, notifier=self.notifier,
+            quota=self.quota, notifier=self.notifier, history=self.history,
         )
         self.dedup = TTLCache(maxsize=4096, ttl=3600.0)
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="qqbot-worker")
@@ -2163,6 +2515,8 @@ class QQBotWebhookApp:
             "/幫助", "/帮助", "/help", "/菜單", "/菜单", "/menu", "/指令", "/命令",
             "/下載", "/下载", "/dl",
             "/任務", "/任务", "/進度", "/进度", "/分享", "/share", "/取消", "/cancel",
+            "/已下載", "/已下载", "/下載記錄", "/下载记录", "/歷史", "/历史", "/history",
+            "/強制下載", "/强制下载", "/版本", "/更新日誌", "/更新日志",
             "/開啟白名單", "/开启白名单", "/關閉白名單", "/关闭白名单",
             "/白名單", "/白名单", "/加白", "/刪白", "/删白", "/我的id", "/我的ID",
             "/限額", "/限额", "/設置並發", "/设置并发", "/設置間隔", "/设置间隔",
